@@ -1,0 +1,336 @@
+/**
+ * 免费翻译服务 — 浏览器式匿名接口，无需 API Key。
+ *
+ * 引擎：
+ *  - Google：translate.googleapis.com/translate_a/single?client=gtx（网页翻译接口）
+ *  - Bing / Microsoft Edge：api-edge.cognitive.microsofttranslator.com
+ *    先用 edge.microsoft.com/translate/auth 获取匿名 Bearer Token，再调用翻译接口。
+ *
+ * 两个接口都是非官方免费端点，可能受地区/频率限制；遇到失败时会自动互相回退。
+ */
+
+import * as https from 'https';
+import { URL } from 'url';
+
+export type TranslateEngine = 'google' | 'bing' | 'auto';
+
+export interface TranslateOptions {
+  /** 源语言，auto 表示自动检测 */
+  from?: string;
+  /** 目标语言 */
+  to: string;
+  /** 优先使用的引擎；auto 表示 Google 失败后回退 Bing */
+  engine?: TranslateEngine;
+  /** 单次请求超时（毫秒） */
+  timeoutMs?: number;
+}
+
+export interface TranslateResult {
+  text: string;
+  engine: Exclude<TranslateEngine, 'auto'>;
+  detectedSource?: string;
+}
+
+interface Segment {
+  translated: string;
+  detected?: string;
+}
+
+interface TranslationItem {
+  translations?: { text?: string }[];
+  detectedLanguage?: { language?: string };
+}
+
+const DEFAULT_TIMEOUT = 15000;
+/** 免费接口单次请求文本上限，留出 URL 编码余量 */
+const MAX_CHUNK_CHARS = 1800;
+const USER_AGENT =
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
+
+/** 常见目标语言的中文名，用于配置界面 */
+export const TARGET_LANGUAGES: { code: string; label: string }[] = [
+  { code: 'zh-CN', label: '简体中文' },
+  { code: 'zh-TW', label: '繁体中文' },
+  { code: 'en', label: '英语' },
+  { code: 'ja', label: '日语' },
+  { code: 'ko', label: '韩语' },
+  { code: 'fr', label: '法语' },
+  { code: 'de', label: '德语' },
+  { code: 'es', label: '西班牙语' },
+  { code: 'ru', label: '俄语' },
+  { code: 'it', label: '意大利语' },
+  { code: 'pt', label: '葡萄牙语' },
+  { code: 'ar', label: '阿拉伯语' }
+];
+
+/** 把用户可读的语言名或代码规范化成接口代码 */
+export function normalizeLanguage(lang: string): string {
+  const map: Record<string, string> = {
+    'auto': 'auto', '自动检测': 'auto',
+    'zh-cn': 'zh-CN', 'zh': 'zh-CN', '中文': 'zh-CN', '简体中文': 'zh-CN',
+    'zh-tw': 'zh-TW', '繁体中文': 'zh-TW',
+    'en': 'en', '英语': 'en', 'english': 'en',
+    'ja': 'ja', '日语': 'ja', 'japanese': 'ja',
+    'ko': 'ko', '韩语': 'ko', 'korean': 'ko',
+    'fr': 'fr', '法语': 'fr', 'french': 'fr',
+    'de': 'de', '德语': 'de', 'german': 'de',
+    'es': 'es', '西班牙语': 'es', 'spanish': 'es',
+    'ru': 'ru', '俄语': 'ru', 'russian': 'ru'
+  };
+  return map[lang.toLowerCase()] || lang;
+}
+
+/** Bing / Edge 接口使用的语言代码（BFF 用 zh-Hans 而非 zh-CN） */
+function toBingLang(code: string): string {
+  const lower = code.toLowerCase();
+  if (lower === 'zh-cn' || lower === 'zh') { return 'zh-Hans'; }
+  if (lower === 'zh-tw') { return 'zh-Hant'; }
+  return code;
+}
+
+/** 把文本按段落/换行切成适合免费接口的分块，尽量不切断行 */
+function chunkText(text: string, maxChars: number = MAX_CHUNK_CHARS): string[] {
+  if (text.length <= maxChars) { return [text]; }
+  const chunks: string[] = [];
+  let current = '';
+  // 优先在换行处切分，避免破坏 Markdown/代码结构
+  const lines = text.split('\n');
+  for (let lineIndex = 0; lineIndex < lines.length; lineIndex++) {
+    const line = lines[lineIndex];
+    const suffix = lineIndex < lines.length - 1 ? '\n' : '';
+    const piece = line + suffix;
+    if (piece.length > maxChars) {
+      // 单行超长时按长度硬切（保留行尾换行到最后一个片段）
+      if (current) { chunks.push(current); current = ''; }
+      let rest = piece;
+      while (rest.length > maxChars) {
+        chunks.push(rest.slice(0, maxChars));
+        rest = rest.slice(maxChars);
+      }
+      current = rest;
+    } else if (current.length + piece.length > maxChars && current.length > 0) {
+      chunks.push(current);
+      current = piece;
+    } else {
+      current += piece;
+    }
+  }
+  if (current) { chunks.push(current); }
+  return chunks;
+}
+
+/** 统一的 HTTPS 请求辅助，返回状态码与响应体 */
+function request(
+  url: string,
+  method: 'GET' | 'POST' = 'GET',
+  headers: Record<string, string> = {},
+  body?: string,
+  timeoutMs: number = DEFAULT_TIMEOUT
+): Promise<{ status: number; body: string; headers: Record<string, string | string[] | undefined> }> {
+  return new Promise((resolve, reject) => {
+    const target = new URL(url);
+    const req = https.request(
+      target,
+      {
+        method,
+        headers: {
+          'User-Agent': USER_AGENT,
+          'Accept': '*/*',
+          ...headers
+        }
+      },
+      (res: import('http').IncomingMessage) => {
+        let data = '';
+        res.setEncoding('utf8');
+        res.on('data', (chunk: string) => {
+          data += chunk;
+          // 防止响应过大撑爆内存
+          if (data.length > 5 * 1024 * 1024) { req.destroy(new Error('响应体过大')); }
+        });
+        res.on('end', () => resolve({ status: res.statusCode || 0, body: data, headers: res.headers }));
+      }
+    );
+    req.on('error', reject);
+    req.setTimeout(timeoutMs, () => req.destroy(new Error('请求超时，请检查网络或代理设置')));
+    if (body) { req.write(body, 'utf8'); }
+    req.end();
+  });
+}
+
+/** 把所有分块的译文按顺序拼回原文 */
+async function translateSegments(
+  text: string,
+  translateChunk: (chunk: string) => Promise<Segment[]>,
+  maxChars: number
+): Promise<{ text: string; detectedSource?: string }> {
+  const chunks = chunkText(text, maxChars);
+  const results: Segment[] = [];
+  let detectedSource: string | undefined;
+  for (const chunk of chunks) {
+    const segments = await translateChunk(chunk);
+    results.push(...segments);
+    const detected = segments.find(s => s.detected)?.detected;
+    if (detected) { detectedSource = detected; }
+  }
+  return { text: results.map(s => s.translated).join(''), detectedSource };
+}
+
+/** Google 免费翻译接口：返回分段译文数组 */
+async function googleTranslate(text: string, options: TranslateOptions): Promise<{ text: string; detectedSource?: string }> {
+  return translateSegments(text, async (chunk) => {
+    const url = new URL('https://translate.googleapis.com/translate_a/single');
+    url.searchParams.set('client', 'gtx');
+    url.searchParams.set('sl', normalizeLanguage(options.from || 'auto'));
+    url.searchParams.set('tl', normalizeLanguage(options.to));
+    url.searchParams.set('dt', 't');
+    url.searchParams.set('q', chunk);
+
+    const res = await request(url.toString(), 'GET', {}, undefined, options.timeoutMs);
+    if (res.status === 302 || res.status === 429) {
+      throw new Error('Google 翻译请求被限流（HTTP ' + res.status + '），请稍后重试或切换引擎');
+    }
+    if (res.status !== 200) {
+      throw new Error(`Google 翻译请求失败 (HTTP ${res.status})`);
+    }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(res.body) as unknown;
+    } catch {
+      throw new Error('Google 翻译返回了无法解析的响应');
+    }
+    if (!Array.isArray(parsed) || !Array.isArray(parsed[0])) {
+      throw new Error('Google 翻译响应格式异常');
+    }
+    const segments: Segment[] = (parsed[0] as unknown[]).map((item: unknown) => ({
+      translated: (item as string[])[0] || ''
+    }));
+    if (typeof (parsed as unknown[])[2] === 'string') {
+      segments.push({ translated: '', detected: (parsed as string[])[2] });
+    }
+    return segments;
+  }, MAX_CHUNK_CHARS);
+}
+
+/** Bing 网页翻译的会话凭据：cookie + IG + 防滥用 token，三者缺一不可 */
+let bingAuthCache: { key: string; token: string; ig: string; cookie: string; expiresAt: number } | undefined;
+
+/**
+ * 获取 Bing 网页翻译凭据。
+ * 页面内嵌 params_AbusePreventionHelper = [时间戳, 密钥, 有效期毫秒]。
+ */
+async function getBingAuth(timeoutMs: number): Promise<{ key: string; token: string; ig: string; cookie: string }> {
+  if (bingAuthCache && Date.now() < bingAuthCache.expiresAt) {
+    return bingAuthCache;
+  }
+  const res = await request('https://cn.bing.com/translator', 'GET', {}, undefined, timeoutMs);
+  if (res.status !== 200) {
+    throw new Error(`Bing 翻译页面加载失败 (HTTP ${res.status})`);
+  }
+  const match = res.body.match(/params_AbusePreventionHelper\s*=\s*\[(\d+),\s*"([^"]+)",\s*(\d+)\]/);
+  if (!match) {
+    throw new Error('Bing 翻译凭据解析失败（页面结构可能已变更）');
+  }
+  const [, timestamp, token, ttl] = match;
+  // 会话 cookie：Bing 用它识别同一会话，缺失会返回 400
+  const rawCookies = res.headers['set-cookie'];
+  const cookie = (Array.isArray(rawCookies) ? rawCookies : rawCookies ? [rawCookies] : [])
+    .map(c => c.split(';')[0])
+    .join('; ');
+  // IG 是页面级请求标识
+  const igMatch = res.body.match(/IG:"([^"]+)"/) || res.body.match(/_G\.IG="([^"]+)"/);
+  const ig = igMatch ? igMatch[1] : '';
+  const lifetime = Number(ttl) || 3_600_000;
+  bingAuthCache = {
+    key: timestamp,
+    token,
+    ig,
+    cookie,
+    // 提前 5 分钟过期，避免边界失效
+    expiresAt: Date.now() + lifetime - 5 * 60 * 1000
+  };
+  return bingAuthCache;
+}
+
+/** Bing 网页翻译免费接口（无 API Key，走 translator 页面同款 ttranslatev3） */
+async function bingTranslate(text: string, options: TranslateOptions): Promise<{ text: string; detectedSource?: string }> {
+  const { key, token, ig, cookie } = await getBingAuth(options.timeoutMs || DEFAULT_TIMEOUT);
+  const from = normalizeLanguage(options.from || 'auto');
+  const to = toBingLang(normalizeLanguage(options.to));
+
+  const chunks = chunkText(text, MAX_CHUNK_CHARS);
+  let translated = '';
+  let detectedSource: string | undefined;
+  for (const chunk of chunks) {
+    const form = new URLSearchParams({
+      fromLang: from === 'auto' ? 'en' : from,
+      to,
+      text: chunk,
+      token,
+      key
+    }).toString();
+
+    const endpoint = ig
+      ? `https://cn.bing.com/ttranslatev3?isVertical=1&IG=${encodeURIComponent(ig)}&IID=translator.5028.1`
+      : 'https://cn.bing.com/ttranslatev3?isVertical=1';
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/x-www-form-urlencoded',
+      'Referer': 'https://cn.bing.com/translator',
+      'Origin': 'https://cn.bing.com',
+      'Accept': 'application/json'
+    };
+    if (cookie) { headers['Cookie'] = cookie; }
+    const res = await request(endpoint, 'POST', headers, form, options.timeoutMs);
+    if (res.status !== 200) {
+      // 凭据可能已失效，清除缓存以便下次重新抓取
+      bingAuthCache = undefined;
+      throw new Error(`Bing 翻译请求失败 (HTTP ${res.status})`);
+    }
+    let parsed: TranslationItem[];
+    try {
+      parsed = JSON.parse(res.body) as TranslationItem[];
+    } catch {
+      throw new Error('Bing 翻译返回了无法解析的响应');
+    }
+    if (!Array.isArray(parsed) || !parsed[0]?.translations?.[0]?.text) {
+      // 有时返回 {"statusCode":205} 表示需要刷新凭据重试
+      bingAuthCache = undefined;
+      throw new Error('Bing 翻译响应格式异常');
+    }
+    translated += parsed[0].translations[0].text;
+    if (parsed[0].detectedLanguage?.language) {
+      detectedSource = parsed[0].detectedLanguage.language;
+    }
+  }
+  return { text: translated, detectedSource };
+}
+
+/**
+ * 翻译文本，按配置在 Google / Bing 之间自动回退。
+ */
+export async function translateText(text: string, options: TranslateOptions): Promise<TranslateResult> {
+  if (!text.trim()) { return { text, engine: options.engine === 'bing' ? 'bing' : 'google' }; }
+
+  const target = normalizeLanguage(options.to);
+  const source = normalizeLanguage(options.from || 'auto');
+  if (target === source) {
+    throw new Error('源语言与目标语言相同，无需翻译');
+  }
+
+  const engine = options.engine || 'auto';
+  const engines: Exclude<TranslateEngine, 'auto'>[] =
+    engine === 'auto' ? ['google', 'bing'] : [engine];
+
+  const errors: string[] = [];
+  for (const candidate of engines) {
+    try {
+      const result = candidate === 'google'
+        ? await googleTranslate(text, { ...options, to: target, from: source })
+        : await bingTranslate(text, { ...options, to: target, from: source });
+      return { text: result.text, engine: candidate, detectedSource: result.detectedSource };
+    } catch (err: unknown) {
+      errors.push(`${candidate}: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  throw new Error(`翻译失败（${errors.join('；')}）。请检查网络连接、代理设置，或尝试更换翻译引擎/目标语言。`);
+}

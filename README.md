@@ -34,3 +34,33 @@
 - **打开文件**：在 VS Code 资源管理器中直接左键单击任意支持的文件（`.lnk`、`.AppImage`、`.pdf`）。
 - **右键选择**：亦可通过右键菜单选择 `Open With... -> LNK / AppImage / PDF Viewer`。
 - **导出强类型代码**：支持在命令面板中一键导出结构化元数据为 TypeScript 代码，方便二次开发。
+
+### 4. 文件翻译（浏览器式一键替换）
+- **任意文本文件**：对当前打开的 `.txt`、`.md`、`.json`、代码文件等，或编辑器中选中的文字进行翻译。
+- **一键替换 / 还原**：像浏览器整页翻译一样，译文直接替换到编辑器中；点状态栏「还原原文」即可恢复，不改动磁盘文件。
+- **免费双引擎**：使用 Google / Bing 免费匿名翻译接口，**无需 API Key**；`auto` 模式优先 Google，不可达时自动回退 Bing。
+- **结构保留**：按行切分翻译，Markdown 标题、列表、代码注释的换行结构不会被破坏。
+- **使用方法**：编辑器右键选择 `Lens Translator: Translate File / Selection`，或点右下角状态栏 `$(globe) 翻译`。
+- **配置**：`lens.translation.targetLanguage`（默认 `zh-CN`）、`lens.translation.sourceLanguage`（`auto`）、`lens.translation.engine`（`auto`/`google`/`bing`）。
+
+### 5. 支持的翻译目标语言
+简体中文、繁体中文、英语、日语、韩语、法语、德语、西班牙语、俄语、意大利语、葡萄牙语、阿拉伯语。
+
+---
+
+## 🧪 开发与测试
+
+```bash
+npm run compile      # 编译 TypeScript
+npm test             # 翻译引擎冒烟测试（10 项）
+npm run package      # 打包 VSIX
+npm run lint         # 代码检查
+```
+
+**发布脚本**（需配置 `VSCE_PAT`）：
+
+```bash
+npm run publish:patch   # 1.2.4 -> 1.2.5
+npm run publish:minor   # 1.2.4 -> 1.3.0
+npm run publish:major   # 1.2.4 -> 2.0.0
+```
