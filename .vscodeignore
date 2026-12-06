@@ -1,8 +1,19 @@
 .vscode/**
 .vscode-test/**
-out/test/**
-out/**/*.map
 src/**
+out/**/*.map
+**/*.map
 .gitignore
+.github/**
+scripts/**
 tsconfig.json
+eslint.config.mjs
 vsc-extension-quickstart.md
+
+# 依赖由 media/pdfjs 提供，不需要打包 node_modules
+node_modules/**
+package-lock.json
+
+# 开发/测试产物
+*.vsix
+.tmp-*

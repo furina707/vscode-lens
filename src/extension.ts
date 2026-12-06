@@ -187,13 +187,18 @@ export function activate(context: vscode.ExtensionContext) {
       const label = choice.label;
 
       try {
+        const lineCount = sourceText.split('\n').filter(l => l.trim()).length;
         const result = await vscode.window.withProgress(
           {
             location: vscode.ProgressLocation.Notification,
             title: 'Lens 正在翻译为' + label + '…',
             cancellable: false
           },
-          async () => {
+          async (progress) => {
+            // 长文本耗时较久，给出预估避免用户以为卡死
+            if (lineCount > 20) {
+              progress.report({ message: '共 ' + lineCount + ' 个段落，请稍候' });
+            }
             return translateText(sourceText, {
               from: config.source,
               to: targetLang,

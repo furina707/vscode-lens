@@ -42,6 +42,8 @@ interface TranslationItem {
 }
 
 const DEFAULT_TIMEOUT = 15000;
+/** 逐行翻译时的并发请求数，兼顾速度与免费接口的频率限制 */
+const TRANSLATE_CONCURRENCY = 4;
 /** 免费接口单次请求文本上限，留出 URL 编码余量 */
 const MAX_CHUNK_CHARS = 1800;
 const USER_AGENT =
@@ -162,6 +164,49 @@ function chunkText(text: string, maxChars: number = MAX_CHUNK_CHARS): string[] {
   return chunks;
 }
 
+/**
+ * 按行翻译并保证行结构完全对齐。
+ * 翻译引擎可能合并短行或以不同方式断行，直接整体翻译会丢失换行。
+ * 这里按行独立处理：空行原样保留，非空行逐行翻译，最后拼回相同行数。
+ */
+async function translateLinesAligned(
+  text: string,
+  translateChunk: (chunk: string) => Promise<string>
+): Promise<string> {
+  const lines = text.split('\n');
+  const out: string[] = new Array(lines.length);
+
+  // 空白行原样保留，只有非空行需要请求
+  const pending: number[] = [];
+  for (let i = 0; i < lines.length; i++) {
+    if (lines[i].trim()) { pending.push(i); }
+    else { out[i] = lines[i]; }
+  }
+
+  // 并发处理，避免逐行串行导致大文件等太久
+  let cursor = 0;
+  const worker = async (): Promise<void> => {
+    while (cursor < pending.length) {
+      const index = pending[cursor++];
+      const line = lines[index];
+      if (line.length > MAX_CHUNK_CHARS) {
+        const pieces = chunkText(line, MAX_CHUNK_CHARS);
+        let merged = '';
+        for (const piece of pieces) { merged += await translateChunk(piece); }
+        out[index] = merged;
+      } else {
+        out[index] = await translateChunk(line);
+      }
+    }
+  };
+  const workers = Array.from(
+    { length: Math.min(TRANSLATE_CONCURRENCY, pending.length) },
+    () => worker()
+  );
+  await Promise.all(workers);
+
+  return out.join('\n');
+}
 /** 统一的 HTTPS 请求辅助，返回状态码与响应体 */
 function request(
   url: string,
@@ -200,22 +245,39 @@ function request(
   });
 }
 
-/** 把所有分块的译文按顺序拼回原文 */
+/**
+ * 翻译整段文本，逐行对齐以完整保留换行结构。
+ * 返回拼接后的译文与检测到的源语言。
+ */
 async function translateSegments(
   text: string,
   translateChunk: (chunk: string) => Promise<Segment[]>,
   maxChars: number
 ): Promise<{ text: string; detectedSource?: string }> {
-  const chunks = chunkText(text, maxChars);
-  const results: Segment[] = [];
   let detectedSource: string | undefined;
-  for (const chunk of chunks) {
-    const segments = await translateChunk(chunk);
-    results.push(...segments);
+
+  // 包装：单行/单块翻译，顺带捕获检测到的语言
+  const translateOne = async (piece: string): Promise<string> => {
+    const segments = await translateChunk(piece);
     const detected = segments.find(s => s.detected)?.detected;
     if (detected) { detectedSource = detected; }
+    return segments.map(s => s.translated).join('');
+  };
+
+  // 多行文本逐行翻译，保证输出行数与原文本一致
+  if (text.includes('\n')) {
+    return { text: await translateLinesAligned(text, translateOne), detectedSource };
   }
-  return { text: results.map(s => s.translated).join(''), detectedSource };
+
+  // 单行超长文本仍按字符分块
+  if (text.length > maxChars) {
+    const chunks = chunkText(text, maxChars);
+    let merged = '';
+    for (const chunk of chunks) { merged += await translateOne(chunk); }
+    return { text: merged, detectedSource };
+  }
+
+  return { text: await translateOne(text), detectedSource };
 }
 
 /** Google 免费翻译接口：返回分段译文数组 */
