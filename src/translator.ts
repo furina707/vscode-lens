@@ -88,6 +88,49 @@ function toBingLang(code: string): string {
   return code;
 }
 
+/**
+ * 需要原样保留、不参与翻译的片段类型：
+ *  - Markdown 围栏代码块 ```...```
+ *  - HTML 标签 <...>
+ *  - 模板占位符 ${...} / {{...}} / %s / %d
+ *  - URL
+ */
+const PROTECT_PATTERNS: { name: string; re: RegExp }[] = [
+  { name: 'fence', re: /```[\s\S]*?```/g },
+  { name: 'inlineCode', re: /`[^`\n]+`/g },
+  { name: 'htmlTag', re: /<\/?[a-zA-Z][^>]*>/g },
+  { name: 'template', re: /\$\{[^}]*\}|\{\{[^}]*\}\}/g },
+  { name: 'printf', re: /%[sdfx@]/g },
+  { name: 'url', re: /https?:\/\/[^\s<>"')\]]+/g }
+];
+
+/**
+ * 占位符标记。
+ * 注意两点（均为实测结论）：
+ *  1. 不能用空字节等控制字符，会被翻译服务传输层剥掉；
+ *  2. 不能是纯字母数字（如 PH0），翻译引擎会把它当词翻译成「PH值」。
+ * 用双下划线包裹可稳定保留：__LENSPH0__
+ */
+const PH_OPEN = '__LENSPH';
+const PH_CLOSE = '__';
+
+/**
+ * 把不应翻译的片段替换成占位符，避免代码/链接/模板变量被翻译破坏。
+ * 返回替换后的文本与还原函数。
+ */
+function protectSegments(text: string): { text: string; restore: (s: string) => string } {
+  const saved: string[] = [];
+  let working = text;
+  for (const { re } of PROTECT_PATTERNS) {
+    working = working.replace(re, (match) => {
+      const index = saved.push(match) - 1;
+      return PH_OPEN + index + PH_CLOSE;
+    });
+  }
+  const restore = (translated: string): string =>
+    translated.replace(/__LENSPH(\d+)__/g, (_m, i) => saved[Number(i)] ?? '');
+  return { text: working, restore };
+}
 /** 把文本按段落/换行切成适合免费接口的分块，尽量不切断行 */
 function chunkText(text: string, maxChars: number = MAX_CHUNK_CHARS): string[] {
   if (text.length <= maxChars) { return [text]; }
@@ -320,13 +363,16 @@ export async function translateText(text: string, options: TranslateOptions): Pr
   const engines: Exclude<TranslateEngine, 'auto'>[] =
     engine === 'auto' ? ['google', 'bing'] : [engine];
 
+  // 先把代码块、行内代码、HTML 标签、模板变量、URL 替换为占位符，避免被翻译破坏
+  const { text: guardedText, restore } = protectSegments(text);
+
   const errors: string[] = [];
   for (const candidate of engines) {
     try {
       const result = candidate === 'google'
-        ? await googleTranslate(text, { ...options, to: target, from: source })
-        : await bingTranslate(text, { ...options, to: target, from: source });
-      return { text: result.text, engine: candidate, detectedSource: result.detectedSource };
+        ? await googleTranslate(guardedText, { ...options, to: target, from: source })
+        : await bingTranslate(guardedText, { ...options, to: target, from: source });
+      return { text: restore(result.text), engine: candidate, detectedSource: result.detectedSource };
     } catch (err: unknown) {
       errors.push(`${candidate}: ${err instanceof Error ? err.message : String(err)}`);
     }

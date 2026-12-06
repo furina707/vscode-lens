@@ -155,7 +155,7 @@
     "publish:patch": "vsce publish patch --allow-missing-repository",
     "publish:minor": "vsce publish minor --allow-missing-repository",
     "publish:major": "vsce publish major --allow-missing-repository",
-    "test": "node scripts/smoke-test.js && node scripts/snapshot-test.js",
+    "test": "node scripts/smoke-test.js && node scripts/snapshot-test.js && node scripts/protect-test.js",
     "test:translate": "node scripts/smoke-test.js"
   },
   "devDependencies": {
