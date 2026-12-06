@@ -155,8 +155,10 @@
     "publish:patch": "vsce publish patch --allow-missing-repository",
     "publish:minor": "vsce publish minor --allow-missing-repository",
     "publish:major": "vsce publish major --allow-missing-repository",
-    "test": "node scripts/smoke-test.js && node scripts/snapshot-test.js && node scripts/protect-test.js",
-    "test:translate": "node scripts/smoke-test.js"
+    "test": "node scripts/unit-test.js && node scripts/snapshot-test.js",
+    "test:translate": "node scripts/smoke-test.js",
+    "test:network": "node scripts/smoke-test.js && node scripts/protect-test.js && node scripts/lines-test.js",
+    "test:all": "npm test && npm run test:network"
   },
   "devDependencies": {
     "@eslint/js": "^9.13.0",
