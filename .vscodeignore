@@ -10,10 +10,31 @@ tsconfig.json
 eslint.config.mjs
 vsc-extension-quickstart.md
 
-# 依赖由 media/pdfjs 提供，不需要打包 node_modules
-node_modules/**
-package-lock.json
-
-# 开发/测试产物
+# 本地模型与训练材料按需下载/独立使用，不打包
+models/**
+training/**
+docs/**
 *.vsix
 .tmp-*
+
+# 排除浏览器版运行时（Node 环境用不到，138MB）
+**/onnxruntime-web/**
+
+# sharp 被 transformers.js 在 Node 环境引用，必须保留
+# **/sharp/**
+# **/@img/**
+
+# 排除其他平台的原生二进制，只保留 Windows x64
+**/onnxruntime-node/bin/napi-v6/darwin/**
+**/onnxruntime-node/bin/napi-v6/linux/**
+**/onnxruntime-node/bin/napi-v6/win32/arm64/**
+
+# CPU 推理不需要 DirectML
+**/DirectML.dll
+**/dxcompiler.dll
+**/dxil.dll
+
+# 文档与源映射
+**/*.md
+!readme.md
+!LICENSE.txt

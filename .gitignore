@@ -2,5 +2,7 @@ out
 node_modules
 .vscode-test/
 *.vsix
+models/
+.tmp-*
 .tmp-*
 .tmp-*

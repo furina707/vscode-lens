@@ -27,6 +27,15 @@
 - **虚拟化与懒加载**：首屏秒开可见，配合 `IntersectionObserver` 按需绘制，翻阅顺畅不卡顿。
 - **全套阅读交互**：高 DPI Canvas 渲染、页面缩放、顺时针 90° 旋转、连续滚动追踪与详细文档元数据检视。
 
+
+### 7. 本地离线翻译（可选）
+Lens 可加载本地 ONNX 模型，实现**完全离线**的中英翻译：无需联网、无 API Key、无频率限制。
+
+- 执行命令面板 `Lens Translator: Download Local Translation Model (en-zh, ~107MB)` 下载模型
+- 在设置中将 `lens.translation.engine` 设为 `local`，或设 `lens.translation.preferLocal: true` 让模型可用时自动优先本地
+- 运行时依赖已打包进扩展（约 29MB），模型按需下载（约 107MB）
+
+基于 Helsinki-NLP/opus-mt-en-zh 量化模型，首次加载约 1.7 秒，之后约 1 秒/句。仅支持英→中。
 ---
 
 ## 🚀 使用方式

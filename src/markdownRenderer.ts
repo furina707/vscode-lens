@@ -176,6 +176,105 @@ export function renderMarkdown(source: string): string {
   return html.join('\n');
 }
 
+
+/**
+ * 生成流式页面。
+ * 首屏立刻显示指定内容（通常是原文或已缓存的译文），
+ * 之后扩展通过 postMessage 逐块推送译文，实现流水式替换。
+ */
+export function renderStreamingPage(
+  _unused: null,
+  title: string,
+  _blockCount: number,
+  bodyHtml: string,
+): string {
+  const script = [
+    '<script>',
+    '  window.addEventListener("message", (event) => {',
+    '    const msg = event.data;',
+    '    if (!msg) { return; }',
+    '    if (msg.type === "updateBlock") {',
+    '      const el = document.getElementById("lens-block-" + msg.index);',
+    '      if (el) {',
+    '        el.innerHTML = msg.html;',
+    '        el.classList.add("lens-fresh");',
+    '        setTimeout(() => el.classList.remove("lens-fresh"), 1200);',
+    '      }',
+    '    } else if (msg.type === "done") {',
+    '      const bar = document.getElementById("lens-status");',
+    '      if (bar) {',
+    '        bar.textContent = msg.text || "";',
+    '        if (msg.text === "翻译完成") { setTimeout(() => bar.remove(), 2000); }',
+    '      }',
+    '    }',
+    '  });',
+    '</script>'
+  ].join('\n');
+  return `<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>${escapeHtml(title)}</title>
+  <style>
+    body {
+      font-family: var(--vscode-font-family, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif);
+      font-size: 15px;
+      line-height: 1.75;
+      color: var(--vscode-editor-foreground, #d4d4d4);
+      background: var(--vscode-editor-background, #1e1e1e);
+      margin: 0 auto;
+      padding: 32px 40px 80px;
+      max-width: 860px;
+    }
+    h1 { font-size: 1.9em; margin: 0.6em 0 0.4em; border-bottom: 1px solid var(--vscode-panel-border, #333); padding-bottom: 0.3em; }
+    h2 { font-size: 1.45em; margin: 1.6em 0 0.5em; }
+    h3 { font-size: 1.2em; margin: 1.3em 0 0.4em; }
+    h4, h5, h6 { font-size: 1.05em; margin: 1.1em 0 0.3em; }
+    p { margin: 0.75em 0; }
+    a { color: var(--vscode-textLink-foreground, #3794ff); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    code { font-family: var(--vscode-editor-font-family, Consolas, monospace); font-size: 0.9em; background: var(--vscode-textCodeBlock-background, #2d2d2d); padding: 0.15em 0.4em; border-radius: 4px; }
+    pre { background: var(--vscode-textCodeBlock-background, #2d2d2d); padding: 14px 16px; border-radius: 6px; overflow-x: auto; }
+    pre code { background: none; padding: 0; }
+    blockquote { margin: 1em 0; padding: 0.4em 1em; border-left: 3px solid var(--vscode-textBlockQuote-border, #555); color: var(--vscode-textBlockQuote-foreground, #aaa); }
+    ul, ol { margin: 0.7em 0; padding-left: 1.6em; }
+    li { margin: 0.35em 0; }
+    img { max-width: 100%; border-radius: 6px; }
+    hr { border: none; border-top: 1px solid var(--vscode-panel-border, #333); margin: 2em 0; }
+    /* 译文到达时的高亮扩散效果 */
+    .lens-block { transition: background-color 0.9s ease; border-radius: 6px; }
+    .lens-block.lens-fresh { background-color: color-mix(in srgb, var(--vscode-textLink-foreground, #3794ff) 14%, transparent); }
+    #lens-status {
+      position: fixed; right: 20px; bottom: 16px;
+      font-size: 12px; padding: 5px 12px; border-radius: 14px;
+      background: var(--vscode-badge-background, #4d4d4d);
+      color: var(--vscode-badge-foreground, #fff);
+      opacity: 0.85; pointer-events: none;
+    }
+  </style>
+</head>
+<body>
+${bodyHtml}
+<div id="lens-status">正在翻译…</div>
+${script}
+</body>
+</html>`;
+}
+/**
+ * 把 Markdown 拆块并渲染成带 id 的容器，供流式替换使用。
+ * 原文先以原样展示，译文到达后按 index 覆盖对应容器。
+ */
+export function renderBlocksWithIds(blocks: string[]): string {
+  return blocks
+    .map((md, i) => '<div class="lens-block" id="lens-block-' + i + '">' + renderMarkdown(md) + '</div>')
+    .join('\n');
+}
+
+/** 渲染单个块的译文 HTML（用于 postMessage 推送） */
+export function renderBlockHtml(markdown: string): string {
+  return renderMarkdown(markdown);
+}
 /** 把 Markdown 包成完整的 HTML 页面，使用 VS Code 主题变量 */
 export function renderMarkdownPage(markdown: string, title: string): string {
   return `<!DOCTYPE html>

@@ -2,7 +2,7 @@
   "name": "vscode-lens",
   "displayName": "Lens - Universal File Inspector",
   "description": "Universal file inspector, editor, viewer and translator for VS Code with zero native dependencies.",
-  "version": "1.2.12",
+  "version": "1.3.0",
   "publisher": "furina707",
   "license": "MIT",
   "repository": {
@@ -59,6 +59,11 @@
         "command": "lens.refreshReleaseNotes",
         "title": "Refresh Release Notes (ignore cache)",
         "category": "Lens Translator"
+      },
+      {
+        "command": "lens.downloadLocalModel",
+        "title": "Download Local Translation Model (en-zh, ~107MB)",
+        "category": "Lens Translator"
       }
     ],
     "configuration": {
@@ -79,15 +84,22 @@
           "enum": [
             "auto",
             "google",
-            "bing"
+            "bing",
+            "local"
           ],
           "default": "auto",
           "enumDescriptions": [
             "Try Google first, then fall back to Bing",
             "Google Translate free web endpoint",
-            "Bing / Microsoft Edge free translator endpoint"
+            "Bing / Microsoft Edge free translator endpoint",
+            "Local ONNX model (offline, en-zh only, requires model download)"
           ],
           "description": "Preferred free translation engine. No API key required."
+        },
+        "lens.translation.preferLocal": {
+          "type": "boolean",
+          "default": false,
+          "description": "Prefer the local offline model when available (en-zh only)."
         }
       }
     },
@@ -207,6 +219,7 @@
     "typescript-eslint": "^8.26.0"
   },
   "dependencies": {
+    "@huggingface/transformers": "^4.3.2",
     "pdfjs-dist": "^3.11.174"
   }
 }

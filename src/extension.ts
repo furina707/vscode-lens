@@ -1,13 +1,18 @@
 import * as vscode from 'vscode';
 import * as fs from 'fs';
+import * as path from 'path';
+import * as https from 'https';
+import { IncomingMessage } from 'http';
 import { parseLnkBuffer } from './lnkParser';
 import { LnkEditorProvider } from './lnkEditorProvider';
 import { parseAppImageBuffer } from './appImageParser';
 import { AppImageEditorProvider } from './appImageEditorProvider';
 import { PdfEditorProvider } from './pdfEditorProvider';
 import { fetchReleaseNotes } from './releaseNotes';
-import { renderMarkdownPage } from './markdownRenderer';
+import { renderMarkdownPage, renderStreamingPage, renderBlocksWithIds, renderBlockHtml } from './markdownRenderer';
+import { splitIntoBlocks, isTranslatableBlock } from './streamBlocks';
 import { ReleaseNotesCache } from './releaseNotesCache';
+import { findModelDir, translateLocally } from './localTranslator';
 import {
   translateText,
   normalizeLanguage,
@@ -15,6 +20,45 @@ import {
   TranslateEngine
 } from './translator';
 
+
+/**
+ * 下载单个文件，支持 HuggingFace 的 301/302/307/308 重定向与用户取消。
+ */
+async function downloadFile(
+  url: string,
+  dest: string,
+  token: vscode.CancellationToken,
+  depth = 5
+): Promise<void> {
+  if (token.isCancellationRequested) { throw new Error('cancelled'); }
+
+  return new Promise<void>((resolve, reject) => {
+    const req = https.get(url, { headers: { 'User-Agent': 'vscode-lens/' + vscode.version } }, (res: IncomingMessage) => {
+      if ([301, 302, 307, 308].includes(res.statusCode || 0) && res.headers.location) {
+        res.resume();
+        const next = res.headers.location.startsWith('http')
+          ? res.headers.location
+          : new URL(res.headers.location, url).toString();
+        downloadFile(next, dest, token, depth - 1).then(resolve).catch(reject);
+        return;
+      }
+      if (res.statusCode !== 200) {
+        res.resume();
+        reject(new Error('HTTP ' + res.statusCode + ' 下载 ' + url));
+        return;
+      }
+      const ws = fs.createWriteStream(dest);
+      res.on('data', () => {
+        if (token.isCancellationRequested) { req.destroy(); ws.destroy(); reject(new Error('cancelled')); }
+      });
+      res.pipe(ws);
+      ws.on('finish', () => resolve());
+      ws.on('error', reject);
+    });
+    req.on('error', reject);
+    req.setTimeout(180000, () => req.destroy(new Error('下载超时')));
+  });
+}
 /** 译文替换后保存的原文快照，用于一键还原（不写入磁盘） */
 interface TranslationSnapshot {
   original: string;
@@ -32,7 +76,9 @@ function getTranslationConfig() {
   return {
     target: normalizeLanguage(config.get<string>('targetLanguage', 'zh-CN')),
     source: normalizeLanguage(config.get<string>('sourceLanguage', 'auto')),
-    engine: config.get<TranslateEngine>('engine', 'auto')
+    engine: config.get<TranslateEngine | 'local'>('engine', 'auto'),
+    /** 优先使用本地离线模型（若已下载） */
+    preferLocal: config.get<boolean>('preferLocal', false)
   };
 }
 
@@ -202,10 +248,25 @@ export function activate(context: vscode.ExtensionContext) {
             if (lineCount > 20) {
               progress.report({ message: '共 ' + lineCount + ' 个段落，请稍候' });
             }
+
+            // 优先使用本地离线引擎（仅支持英→中，且需已下载模型）
+            const localDir = findModelDir(context.extensionUri.fsPath, context.globalStorageUri.fsPath);
+            const canUseLocal = localDir && targetLang.startsWith('zh') && config.engine !== 'google' && config.engine !== 'bing';
+            const wantLocal = config.engine === 'local' || (config.preferLocal && canUseLocal);
+
+            if (wantLocal) {
+              if (!localDir) {
+                throw new Error('本地翻译模型未安装。请运行命令「Lens Translator: 下载本地翻译模型」，或改用在线引擎。');
+              }
+              progress.report({ message: '本地模型翻译中（离线）' });
+              const r = await translateLocally(localDir, sourceText);
+              return { text: r.text, engine: 'local' as const, detectedSource: 'en' };
+            }
+
             return translateText(sourceText, {
               from: config.source,
               to: targetLang,
-              engine: config.engine
+              engine: config.engine as TranslateEngine
             });
           }
         );
@@ -329,73 +390,107 @@ export function activate(context: vscode.ExtensionContext) {
       const config = getTranslationConfig();
       const targetLang = inferTargetLanguage();
 
-      try {
-        // 先查缓存：命中时无需任何网络请求，打开即为秒开
-        const cached = releaseNotesCache.get(version, targetLang);
-        let markdown: string;
-        let displayVersion: string;
-        let engineName: string;
-
-        if (cached) {
-          markdown = cached.markdown;
-          displayVersion = cached.version;
-          engineName = cached.engine;
-        } else {
-          const fetched = await vscode.window.withProgress(
-            {
-              location: vscode.ProgressLocation.Notification,
-              title: 'Lens: 正在获取并翻译 VS Code ' + version + ' 发布说明…',
-              cancellable: false
-            },
-            async (progress) => {
-              progress.report({ message: '获取 Markdown 原文' });
-              const notes = await fetchReleaseNotes(version);
-
-              progress.report({ message: '翻译中（原文 ' + Math.round(notes.markdown.length / 1024) + ' KB）' });
-              const translated = await translateText(notes.markdown, {
-                from: config.source,
-                to: targetLang,
-                engine: config.engine
-              });
-              return { notes, translated };
-            }
-          );
-
-          markdown = fetched.translated.text;
-          displayVersion = fetched.notes.version;
-          engineName = fetched.translated.engine;
-
-          // 写缓存，下次打开秒开
-          releaseNotesCache.set({
-            version,
-            targetLanguage: targetLang,
-            markdown,
-            engine: engineName,
-            cachedAt: Date.now()
-          });
-        }
-
-        // 以渲染后的网页展示译文，阅读体验接近原文页面
+      // 1) 缓存命中：直接秒开，无需任何网络
+      const cached = releaseNotesCache.get(version, targetLang);
+      if (cached) {
         const panel = vscode.window.createWebviewPanel(
           'lens.releaseNotesTranslated',
-          'VS Code ' + displayVersion + ' 发布说明（' + (cached ? '缓存' : '中文') + '）',
+          'VS Code ' + cached.version + ' 发布说明（缓存）',
           vscode.ViewColumn.Active,
           { enableScripts: false, retainContextWhenHidden: true }
         );
         panel.webview.html = renderMarkdownPage(
-          markdown,
-          'VS Code ' + displayVersion + ' 发布说明'
+          cached.markdown,
+          'VS Code ' + cached.version + ' 发布说明'
         );
+        return;
+      }
 
-        if (!cached) {
-          const engine = engineName === 'google' ? 'Google' : 'Bing';
-          vscode.window.showInformationMessage(
-            'Lens: VS Code ' + displayVersion + ' 发布说明已翻译（' + engine + '），已缓存，下次秒开'
-          );
-        }
+      // 2) 未命中：先取原文并立刻渲染，然后逐块翻译、流水式替换
+      let notes;
+      try {
+        notes = await vscode.window.withProgress(
+          {
+            location: vscode.ProgressLocation.Notification,
+            title: 'Lens: 正在获取 VS Code ' + version + ' 发布说明…',
+            cancellable: false
+          },
+          async () => fetchReleaseNotes(version)
+        );
       } catch (err: unknown) {
         vscode.window.showErrorMessage('Lens: ' + (err instanceof Error ? err.message : String(err)));
+        return;
       }
+
+      const blocks = splitIntoBlocks(notes.markdown);
+      const panel = vscode.window.createWebviewPanel(
+        'lens.releaseNotesTranslated',
+        'VS Code ' + notes.version + ' 发布说明',
+        vscode.ViewColumn.Active,
+        { enableScripts: true, retainContextWhenHidden: true }
+      );
+
+      // 首屏立刻显示原文（带块 id，便于后续替换）
+      panel.webview.html = renderStreamingPage(
+        null,
+        'VS Code ' + notes.version + ' 发布说明',
+        blocks.length,
+        renderBlocksWithIds(blocks.map((b: { source: string }) => b.source))
+      );
+
+      // 3) 后台逐块翻译，边翻译边推送
+      void (async () => {
+        const translated = new Array<string>(blocks.length);
+        let doneCount = 0;
+        let cursor = 0;
+        const concurrency = 3;
+
+        const worker = async (): Promise<void> => {
+          while (cursor < blocks.length) {
+            const index = cursor++;
+            const block = blocks[index];
+            if (!isTranslatableBlock(block.source)) {
+              translated[index] = block.source;
+              continue;
+            }
+            try {
+              const res = await translateText(block.source, {
+                from: config.source,
+                to: targetLang,
+                engine: config.engine === 'local' ? 'auto' : config.engine
+              });
+              translated[index] = res.text;
+              await panel.webview.postMessage({
+                type: 'updateBlock',
+                index: block.index,
+                html: renderBlockHtml(res.text)
+              });
+            } catch {
+              // 单块失败时保留原文，不中断整体流程
+              translated[index] = block.source;
+            }
+            doneCount++;
+            await panel.webview.postMessage({
+              type: 'done',
+              text: '正在翻译 ' + doneCount + '/' + blocks.length
+            });
+          }
+        };
+
+        await Promise.all(
+          Array.from({ length: Math.min(concurrency, blocks.length) }, () => worker())
+        );
+
+        // 全部完成后写缓存，下次秒开
+        releaseNotesCache.set({
+          version,
+          targetLanguage: targetLang,
+          markdown: translated.join('\n\n'),
+          engine: config.engine === 'auto' ? 'google' : config.engine,
+          cachedAt: Date.now()
+        });
+        await panel.webview.postMessage({ type: 'done', text: '翻译完成' });
+      })();
     }
   );
 
@@ -414,6 +509,56 @@ export function activate(context: vscode.ExtensionContext) {
   });
 
   context.subscriptions.push(releaseNotesCmd, clearCacheCmd, refreshCmd);
+
+  /**
+   * 下载本地翻译模型（约 107MB）。
+   * 不打包进扩展，避免 VSIX 体积暴涨；用户首次使用时按需下载。
+   */
+  const downloadModelCmd = vscode.commands.registerCommand('lens.downloadLocalModel', async () => {
+    const targetDir = path.join(context.globalStorageUri.fsPath, 'models', 'en-zh-onnx');
+    const existing = findModelDir(context.extensionUri.fsPath, context.globalStorageUri.fsPath);
+    if (existing) {
+      const pick = await vscode.window.showInformationMessage(
+        '本地翻译模型已安装：' + existing,
+        '重新下载', '取消'
+      );
+      if (pick !== '重新下载') { return; }
+    }
+
+    const consent = await vscode.window.showInformationMessage(
+      '将下载中英离线翻译模型（约 107 MB），用于无需联网的本地翻译。是否继续？',
+      { modal: true },
+      '下载'
+    );
+    if (consent !== '下载') { return; }
+
+    const files = [
+      'config.json', 'generation_config.json', 'tokenizer.json', 'tokenizer_config.json',
+      'special_tokens_map.json', 'source.spm', 'target.spm', 'vocab.json',
+      'onnx/encoder_model_quantized.onnx', 'onnx/decoder_model_merged_quantized.onnx'
+    ];
+    const base = 'https://huggingface.co/Xenova/opus-mt-en-zh/resolve/main/';
+
+    await vscode.window.withProgress(
+      { location: vscode.ProgressLocation.Notification, title: 'Lens: 下载本地翻译模型', cancellable: true },
+      async (progress, token) => {
+        let done = 0;
+        for (const file of files) {
+          if (token.isCancellationRequested) { return; }
+          progress.report({ message: file + ' (' + (done + 1) + '/' + files.length + ')' });
+          const dest = path.join(targetDir, file);
+          await fs.promises.mkdir(path.dirname(dest), { recursive: true });
+          await downloadFile(base + file, dest, token);
+          done++;
+        }
+      }
+    );
+
+    vscode.window.showInformationMessage('Lens: 本地翻译模型已就绪，可在设置中把引擎切换为 local');
+  });
+
+  context.subscriptions.push(downloadModelCmd);
+
 
 
   // 状态栏按钮：有译文快照时显示「还原原文」，否则显示「翻译」
