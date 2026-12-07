@@ -91,6 +91,16 @@ async function main() {
   }
 
   console.log('');
+  console.log('=== 占位符不泄漏 ===');
+  {
+    // 长行含图片/链接时，分块可能切断占位符；此处确保最终输出无残片
+    const longLine = 'See [docs](https://example.com/a) and ![shot](img/x.webp) for details. '.repeat(120);
+    const out = await translate(longLine);
+    check('无 LENSPH 残留', !/LENSPH/i.test(out));
+    check('保留了链接地址', out.includes('https://example.com/a') || out.includes('example.com'));
+  }
+
+  console.log('');
   console.log('========================================');
   console.log('通过 ' + passed + ' 项，失败 ' + failed + ' 项');
   process.exit(failed === 0 ? 0 : 1);

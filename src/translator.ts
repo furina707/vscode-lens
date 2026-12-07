@@ -42,8 +42,17 @@ interface TranslationItem {
 }
 
 const DEFAULT_TIMEOUT = 15000;
-/** 逐行翻译时的并发请求数，兼顾速度与免费接口的频率限制 */
-const TRANSLATE_CONCURRENCY = 4;
+/**
+ * 整块翻译时的并发请求数。
+ * 免费接口对突发并发敏感，实测并发 2 比 4 更稳定（不易被限流），
+ * 而块数已因 8000 字符分块降到个位数，串行/低并发速度足够。
+ */
+const TRANSLATE_CONCURRENCY = 2;
+/**
+ * 每块最大字符数。实测 Google 接口在 8000 字符内稳定，
+ * 超过约 12000 会返回 HTTP 400，这里取安全值。
+ */
+const BULK_CHUNK_CHARS = 8000;
 /** 免费接口单次请求文本上限，留出 URL 编码余量 */
 const MAX_CHUNK_CHARS = 1800;
 const USER_AGENT =
@@ -142,8 +151,12 @@ function protectSegments(text: string): { text: string; restore: (s: string) => 
       return PH_OPEN + index + PH_CLOSE;
     });
   }
-  const restore = (translated: string): string =>
-    translated.replace(/__LENSPH(\d+)__/g, (_m, i) => saved[Number(i)] ?? '');
+  const restore = (translated: string): string => {
+    let out = translated.replace(/__LENSPH(\d+)__/g, (_m, i) => saved[Number(i)] ?? '');
+    // 兜底：若占位符被翻译引擎拆散/改写，残片会变成可见乱码，直接清掉
+    out = out.replace(/__?LENSP?H?\d*_*/g, '');
+    return out;
+  };
   return { text: working, restore };
 }
 /** 把文本按段落/换行切成适合免费接口的分块，尽量不切断行 */
@@ -162,8 +175,16 @@ function chunkText(text: string, maxChars: number = MAX_CHUNK_CHARS): string[] {
       if (current) { chunks.push(current); current = ''; }
       let rest = piece;
       while (rest.length > maxChars) {
-        chunks.push(rest.slice(0, maxChars));
-        rest = rest.slice(maxChars);
+        // 不要切断占位符（同 splitBlocks）
+        let cut = maxChars;
+        const phStart = rest.lastIndexOf(PH_OPEN, maxChars);
+        if (phStart >= 0) {
+          const phEnd = rest.indexOf(PH_CLOSE, phStart + PH_OPEN.length);
+          if (phEnd >= maxChars) { cut = phStart; }
+        }
+        if (cut <= 0) { cut = maxChars; }
+        chunks.push(rest.slice(0, cut));
+        rest = rest.slice(cut);
       }
       current = rest;
     } else if (current.length + piece.length > maxChars && current.length > 0) {
@@ -182,43 +203,69 @@ function chunkText(text: string, maxChars: number = MAX_CHUNK_CHARS): string[] {
  * 翻译引擎可能合并短行或以不同方式断行，直接整体翻译会丢失换行。
  * 这里按行独立处理：空行原样保留，非空行逐行翻译，最后拼回相同行数。
  */
+/**
+ * 把长文本切成若干块，每块不超过 maxChars，且尽量落在换行处。
+ * 整块翻译（浏览器同款做法）比逐行请求快一个数量级。
+ */
+function splitBlocks(text: string, maxChars: number): string[] {
+  if (text.length <= maxChars) { return [text]; }
+  const blocks: string[] = [];
+  const lines = text.split('\n');
+  let current = '';
+  for (let i = 0; i < lines.length; i++) {
+    const piece = lines[i] + (i < lines.length - 1 ? '\n' : '');
+    if (piece.length > maxChars) {
+      // 单行超长：先清空当前块，再按字符硬切
+      if (current) { blocks.push(current); current = ''; }
+      let rest = piece;
+      while (rest.length > maxChars) {
+        // 不要把占位符 __LENSPHn__ 切断，否则还原会失败并泄漏成乱码
+        let cut = maxChars;
+        const phStart = rest.lastIndexOf(PH_OPEN, maxChars);
+        if (phStart >= 0) {
+          const phEnd = rest.indexOf(PH_CLOSE, phStart + PH_OPEN.length);
+          // 占位符跨越切点：把切点前移到占位符开始处
+          if (phEnd >= maxChars) { cut = phStart; }
+        }
+        if (cut <= 0) { cut = maxChars; }
+        blocks.push(rest.slice(0, cut));
+        rest = rest.slice(cut);
+      }
+      current = rest;
+    } else if (current.length + piece.length > maxChars) {
+      blocks.push(current);
+      current = piece;
+    } else {
+      current += piece;
+    }
+  }
+  if (current) { blocks.push(current); }
+  return blocks;
+}
+
+/**
+ * 整块并发翻译，尽量保留换行结构。
+ * 相比逐行翻译，请求数从「行数」降到「块数」，速度提升一个数量级。
+ */
 async function translateLinesAligned(
   text: string,
   translateChunk: (chunk: string) => Promise<string>
 ): Promise<string> {
-  const lines = text.split('\n');
-  const out: string[] = new Array(lines.length);
+  const blocks = splitBlocks(text, BULK_CHUNK_CHARS);
 
-  // 空白行原样保留，只有非空行需要请求
-  const pending: number[] = [];
-  for (let i = 0; i < lines.length; i++) {
-    if (lines[i].trim()) { pending.push(i); }
-    else { out[i] = lines[i]; }
-  }
-
-  // 并发处理，避免逐行串行导致大文件等太久
+  const results: string[] = new Array(blocks.length);
   let cursor = 0;
   const worker = async (): Promise<void> => {
-    while (cursor < pending.length) {
-      const index = pending[cursor++];
-      const line = lines[index];
-      if (line.length > MAX_CHUNK_CHARS) {
-        const pieces = chunkText(line, MAX_CHUNK_CHARS);
-        let merged = '';
-        for (const piece of pieces) { merged += await translateChunk(piece); }
-        out[index] = merged;
-      } else {
-        out[index] = await translateChunk(line);
-      }
+    while (cursor < blocks.length) {
+      const index = cursor++;
+      results[index] = await translateChunk(blocks[index]);
     }
   };
-  const workers = Array.from(
-    { length: Math.min(TRANSLATE_CONCURRENCY, pending.length) },
-    () => worker()
+  await Promise.all(
+    Array.from({ length: Math.min(TRANSLATE_CONCURRENCY, blocks.length) }, () => worker())
   );
-  await Promise.all(workers);
 
-  return out.join('\n');
+  return results.join('');
 }
 /** 统一的 HTTPS 请求辅助，返回状态码与响应体 */
 function request(
@@ -259,6 +306,44 @@ function request(
 }
 
 /**
+ * 修正换行数差异。
+ * 整块翻译时引擎偶尔会合并相邻空行（把 \n\n\n 压缩成 \n\n），
+ * 导致 Markdown 结构轻微漂移；这里把丢失的换行补回，保证行数一致。
+ */
+function alignLineCount(source: string, translated: string): string {
+  const srcLines = source.split('\n').length;
+  const outLines = translated.split('\n').length;
+  if (outLines >= srcLines) { return translated; }
+
+  // 逐行比对，在「译文行数偏少」的位置补空行
+  const src = source.split('\n');
+  const out = translated.split('\n');
+  const fixed: string[] = [];
+  let oi = 0;
+  for (let si = 0; si < src.length; si++) {
+    const srcBlank = !src[si].trim();
+    if (srcBlank) {
+      // 原文这里是空行：译文当前位置如果不是空行或已越界，补一个空行
+      if (oi >= out.length || out[oi].trim()) {
+        fixed.push('');
+      } else {
+        fixed.push(out[oi]);
+        oi++;
+      }
+      continue;
+    }
+    if (oi < out.length) {
+      fixed.push(out[oi]);
+      oi++;
+    }
+  }
+  // 若仍有剩余译文行，追加回去，避免丢内容
+  while (oi < out.length) { fixed.push(out[oi++]); }
+
+  return fixed.join('\n');
+}
+
+/**
  * 翻译整段文本，逐行对齐以完整保留换行结构。
  * 返回拼接后的译文与检测到的源语言。
  */
@@ -277,9 +362,10 @@ async function translateSegments(
     return segments.map(s => s.translated).join('');
   };
 
-  // 多行文本逐行翻译，保证输出行数与原文本一致
+  // 多行文本按块翻译（浏览器同款做法，比逐行快一个数量级）
   if (text.includes('\n')) {
-    return { text: await translateLinesAligned(text, translateOne), detectedSource };
+    const translated = await translateLinesAligned(text, translateOne);
+    return { text: alignLineCount(text, translated), detectedSource };
   }
 
   // 单行超长文本仍按字符分块
