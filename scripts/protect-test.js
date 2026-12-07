@@ -74,6 +74,23 @@ async function main() {
   }
 
   console.log('');
+  console.log('=== YAML frontmatter 保持原样 ===');
+  {
+    const fm = '---' + NL + 'Order: 159' + NL + 'ProductEdition: Stable' + NL + '---' + NL + 'Body text here.';
+    const out = await translate(fm);
+    check('frontmatter 未翻译', out.includes('ProductEdition: Stable'), out.split(NL)[2]);
+    check('正文仍翻译', /[\u4e00-\u9fa5]/.test(out));
+  }
+
+  console.log('');
+  console.log('=== 产品名不直译 ===');
+  {
+    const out = await translate('Visual Studio Code is a code editor.');
+    check('保留 Visual Studio Code', out.includes('Visual Studio Code'), out);
+    check('不出现「代码」直译', !out.includes('Visual Studio 代码'));
+  }
+
+  console.log('');
   console.log('========================================');
   console.log('通过 ' + passed + ' 项，失败 ' + failed + ' 项');
   process.exit(failed === 0 ? 0 : 1);

@@ -98,8 +98,12 @@ function toBingLang(code: string): string {
  *  - URL
  */
 const PROTECT_PATTERNS: { name: string; re: RegExp }[] = [
+  // YAML frontmatter：文档元数据（版本号、日期等）翻译后会失效，整体保留
+  { name: 'frontmatter', re: /^---\n[\s\S]*?\n---\n/ },
   { name: 'fence', re: /```[\s\S]*?```/g },
   { name: 'inlineCode', re: /`[^`\n]+`/g },
+  // 产品名与技术术语：直译会变成「Visual Studio 代码」，保留原文更专业
+  { name: 'productName', re: /Visual Studio Code|Visual Studio|VS Code|GitHub|JavaScript|TypeScript|Node\.js/g },
   // 行首 Markdown 标记（# 标题 / > 引用 / - * + 列表）：
   // 翻译引擎会把 # 转成全角 ＃，导致标题失效，必须原样保护
   { name: 'mdLinePrefix', re: /^(?:#{1,6}|>|[-*+])(?= )/gm },

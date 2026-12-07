@@ -302,44 +302,64 @@ export function activate(context: vscode.ExtensionContext) {
   //    在普通编辑器中打开，之后即可用 lens.translate 翻译。
   // ------------------------------------------------------------------
 
-  /** 拉取 VS Code 发布说明并以 Markdown 打开，可直接翻译 */
-  const releaseNotesCmd = vscode.commands.registerCommand('lens.openReleaseNotes', async (versionArg?: string) => {
-    // 优先使用传入版本；否则用当前 VS Code 版本，再不行询问用户
-    let version = versionArg || vscode.version;
-    if (!version) {
-      const input = await vscode.window.showInputBox({
-        title: 'Lens: 翻译 VS Code 发布说明',
-        prompt: '输入要查看的版本号，例如 1.149 或 1.150.0',
-        value: '1.149'
-      });
-      if (!input) { return; }
-      version = input;
-    }
-
-    try {
-      const notes = await vscode.window.withProgress(
-        { location: vscode.ProgressLocation.Notification, title: 'Lens: 正在获取 VS Code ' + version + ' 发布说明…' },
-        async () => fetchReleaseNotes(version)
-      );
-
-      // 用 untitled 文档承载，避免污染用户磁盘；翻译与还原照常工作
-      const doc = await vscode.workspace.openTextDocument({
-        content: notes.markdown,
-        language: 'markdown'
-      });
-      await vscode.window.showTextDocument(doc, { preview: false });
-
-      const pick = await vscode.window.showInformationMessage(
-        'Lens: 已打开 VS Code ' + notes.version + ' 发布说明，是否立即翻译？',
-        '翻译为中文', '稍后'
-      );
-      if (pick === '翻译为中文') {
-        await vscode.commands.executeCommand('lens.translate');
+  /**
+   * 获取 VS Code 发布说明并翻译，直接在编辑器中打开译文。
+   * 版本号解析顺序：显式传入 > 当前 VS Code 版本 > 询问用户。
+   */
+  const releaseNotesCmd = vscode.commands.registerCommand(
+    'lens.openReleaseNotes',
+    async (versionArg?: string | vscode.Uri) => {
+      // 从编辑器标题栏点击时，VS Code 会传入 URI，这里忽略它
+      let version = typeof versionArg === 'string' ? versionArg : vscode.version;
+      if (!version) {
+        const input = await vscode.window.showInputBox({
+          title: 'Lens: 翻译 VS Code 发布说明',
+          prompt: '输入要查看的版本号，例如 1.149 或 1.150.0',
+          value: '1.149'
+        });
+        if (!input) { return; }
+        version = input;
       }
-    } catch (err: unknown) {
-      vscode.window.showErrorMessage('Lens: ' + (err instanceof Error ? err.message : String(err)));
+
+      try {
+        const result = await vscode.window.withProgress(
+          {
+            location: vscode.ProgressLocation.Notification,
+            title: 'Lens: 正在获取并翻译 VS Code ' + version + ' 发布说明…',
+            cancellable: false
+          },
+          async (progress) => {
+            progress.report({ message: '获取 Markdown 原文' });
+            const notes = await fetchReleaseNotes(version);
+
+            progress.report({ message: '翻译中（原文 ' + Math.round(notes.markdown.length / 1024) + ' KB）' });
+            const config = getTranslationConfig();
+            const target = inferTargetLanguage();
+            const translated = await translateText(notes.markdown, {
+              from: config.source,
+              to: target,
+              engine: config.engine
+            });
+            return { notes, translated };
+          }
+        );
+
+        // 直接打开译文文档，省去"打开原文再点翻译"两步
+        const doc = await vscode.workspace.openTextDocument({
+          content: result.translated.text,
+          language: 'markdown'
+        });
+        await vscode.window.showTextDocument(doc, { preview: false });
+
+        const engineName = result.translated.engine === 'google' ? 'Google' : 'Bing';
+        vscode.window.showInformationMessage(
+          'Lens: VS Code ' + result.notes.version + ' 发布说明已翻译（' + engineName + '）'
+        );
+      } catch (err: unknown) {
+        vscode.window.showErrorMessage('Lens: ' + (err instanceof Error ? err.message : String(err)));
+      }
     }
-  });
+  );
 
   context.subscriptions.push(releaseNotesCmd);
 
