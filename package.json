@@ -2,7 +2,7 @@
   "name": "vscode-lens",
   "displayName": "Lens - Universal File Inspector",
   "description": "Universal file inspector, editor, viewer and translator for VS Code with zero native dependencies.",
-  "version": "1.2.11",
+  "version": "1.2.12",
   "publisher": "furina707",
   "license": "MIT",
   "repository": {

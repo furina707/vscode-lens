@@ -31,8 +31,8 @@ async function main() {
     check('Markdown 非空', notes.markdown.length > 1000, notes.markdown.length + ' 字节');
     check('含一级标题', /^# Visual Studio Code/m.test(notes.markdown));
     check('含发布日期', /Release date/i.test(notes.markdown));
-    check('来源为 raw.githubusercontent', notes.sourceUrl.includes('raw.githubusercontent.com'), notes.sourceUrl.slice(0, 50));
-    check('无 frontmatter 外泄（有 ProductEdition）', notes.markdown.includes('ProductEdition'));
+    check('来源为官方站点', notes.sourceUrl.includes('code.visualstudio.com/raw/'), notes.sourceUrl.slice(0, 55));
+    check('正文非空且含实质内容', notes.markdown.length > 8000, notes.markdown.length + ' 字节');
   } catch (e) {
     check('拉取发布说明', false, e.message.slice(0, 80));
   }

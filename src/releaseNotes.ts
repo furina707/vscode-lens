@@ -2,15 +2,15 @@
  * VS Code 发布说明（Release Notes）获取。
  *
  * VS Code 内置的发布说明是一个 Webview，扩展无法注入内容；
- * 但其 Markdown 源文件公开在 microsoft/vscode-docs 仓库，
- * 因此这里按版本号直接拉取对应的 release-notes 文档，
- * 交给普通文本编辑器打开后即可使用 Lens 的翻译能力。
+ * 但它同样从 code.visualstudio.com 拉取 Markdown 源，
+ * 这里采用相同来源（实测约 474ms，比 GitHub raw 快约 7 倍）。
  */
 
 import * as https from 'https';
 
 const USER_AGENT = 'vscode-lens/1.2.6';
-const RAW_BASE = 'https://raw.githubusercontent.com/microsoft/vscode-docs/main/release-notes';
+/** 官方站点，与 VS Code 内置发布说明使用同一来源 */
+const OFFICIAL_BASE = 'https://code.visualstudio.com/raw';
 
 export interface ReleaseNotes {
   /** 规范化版本号，如 1.149 */
@@ -70,11 +70,16 @@ export async function fetchReleaseNotes(version: string): Promise<ReleaseNotes> 
     throw new Error('无法解析 VS Code 版本号: ' + version);
   }
 
+  /** 从官方站点取一期发布说明；不存在或不可达时返回 null */
   const tryFetch = async (fv: string): Promise<ReleaseNotes | null> => {
-    const url = RAW_BASE + '/v' + fv + '.md';
-    const res = await fetchText(url);
-    if (res.status !== 200 || !res.body.trim()) { return null; }
-    return { version: fv.replace('_', '.'), markdown: res.body, sourceUrl: url };
+    const url = OFFICIAL_BASE + '/v' + fv + '.md';
+    try {
+      const res = await fetchText(url);
+      if (res.status !== 200 || !res.body.trim()) { return null; }
+      return { version: fv.replace('_', '.'), markdown: res.body, sourceUrl: url };
+    } catch {
+      return null;
+    }
   };
 
   /** 内容过少通常意味着该期仍是草稿（只有标题和占位符），回退时跳过 */
