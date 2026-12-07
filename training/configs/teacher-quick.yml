@@ -1,0 +1,42 @@
+# ============================================================
+# 快速验证用 teacher 配置：单卡几小时跑通全流程
+# 质量不高（BLEU 约 15），但能验证流水线
+# 用法：bash 99-quick-test.sh
+# ============================================================
+type: transformer
+
+dim-emb: 512
+dim-rnn: 512
+enc-depth: 3
+dec-depth: 3
+transformer-heads: 8
+transformer-dim-ffn: 2048
+transformer-ffn-depth: 2
+transformer-ffn-activation: swish
+transformer-dropout: 0.1
+
+dim-vocabs: [16000, 16000]
+tied-embeddings: true
+tied-embeddings-src: true
+
+learn-rate: 0.0003
+lr-warmup: 4000
+lr-decay-inv-sqrt: 4000
+clip-norm: 1.0
+label-smoothing: 0.1
+exponential-smoothing: true
+
+mini-batch: 128
+maxi-batch: 50
+max-length: 60
+
+valid-freq: 1000
+save-freq: 1000
+disp-freq: 200
+early-stopping: 5
+valid-metrics:
+  - translation
+  - ce-mean-words
+
+fp16: true
+overwrite: true

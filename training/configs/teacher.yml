@@ -1,0 +1,58 @@
+# ============================================================
+# Teacher 模型配置：transformer-big
+# 目标 BLEU：约 30-35（英中，取决于数据量和质量）
+# 显存需求：单卡 24GB 可跑 big，4 卡 batch 更大
+# ============================================================
+type: transformer
+
+# ---- 模型结构 ----
+dim-emb: 1024
+dim-rnn: 1024
+enc-depth: 6
+dec-depth: 6
+transformer-heads: 16
+transformer-dim-ffn: 4096
+transformer-ffn-depth: 2
+transformer-ffn-activation: swish
+transformer-dropout: 0.1
+transformer-dropout-attention: 0.1
+transformer-dropout-ffn: 0.1
+transformer-tied-layers: []
+
+# ---- 词表 ----
+dim-vocabs: [32000, 32000]
+tied-embeddings: true
+tied-embeddings-src: true
+tied-embeddings-all: false
+
+# ---- 训练控制 ----
+learn-rate: 0.0003
+lr-warmup: 16000
+lr-decay-inv-sqrt: 16000
+lr-report: true
+clip-norm: 1.0
+exponential-smoothing: true
+label-smoothing: 0.1
+
+# ---- batch ----
+mini-batch: 512
+maxi-batch: 100
+max-length: 100
+max-length-crop: true
+
+# ---- 验证与保存 ----
+valid-freq: 5000
+save-freq: 5000
+disp-freq: 500
+valid-metrics:
+  - translation
+  - ce-mean-words
+
+# ---- 早停 ----
+early-stopping: 10
+
+# ---- 精度 ----
+fp16: true
+
+# ---- 输出 ----
+overwrite: true

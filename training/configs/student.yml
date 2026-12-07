@@ -1,0 +1,58 @@
+# ============================================================
+# Student 模型配置：tiny11 架构（对齐 Mozilla 官方配置）
+# 目标：体积约 17MB，CPU 单句 < 50ms
+# 参考：firefox-translations-models/models/tiny/esen/metadata.json
+# ============================================================
+type: s2s
+
+# ---- 关键：大幅压缩结构 ----
+dim-emb: 256                 # teacher 的 1/4
+dim-rnn: 1024
+
+# 编码器：6 层双向 GRU（比 LSTM 省内存）
+enc-cell: gru
+enc-cell-depth: 1
+enc-depth: 6
+enc-type: bidirectional
+
+# 解码器：只有 2 层（解码串行，层数直接决定延迟）
+dec-cell: ssru               # 单门控简化单元，计算量降约 40%
+dec-cell-base-depth: 2
+dec-cell-high-depth: 1
+dec-depth: 2
+
+# ---- 词表（与 teacher 共用 SentencePiece 词表） ----
+dim-vocabs: [32000, 32000]
+tied-embeddings: true
+tied-embeddings-src: true
+tied-embeddings-all: true
+layer-normalization: false
+
+# ---- 训练控制 ----
+learn-rate: 0.001
+lr-warmup: 8000
+lr-decay-inv-sqrt: 8000
+lr-report: true
+clip-norm: 1.0
+label-smoothing: 0.1
+exponential-smoothing: true
+
+# ---- batch ----
+mini-batch-fit: true
+maxi-batch: 1000
+max-length: 100
+
+# ---- 验证与保存 ----
+valid-freq: 5000
+save-freq: 5000
+disp-freq: 500
+valid-metrics:
+  - translation
+  - ce-mean-words
+
+early-stopping: 10
+
+# ---- 精度 ----
+fp16: true
+
+overwrite: true
