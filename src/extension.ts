@@ -6,6 +6,7 @@ import { parseAppImageBuffer } from './appImageParser';
 import { AppImageEditorProvider } from './appImageEditorProvider';
 import { PdfEditorProvider } from './pdfEditorProvider';
 import { fetchReleaseNotes } from './releaseNotes';
+import { renderMarkdownPage } from './markdownRenderer';
 import {
   translateText,
   normalizeLanguage,
@@ -344,16 +345,21 @@ export function activate(context: vscode.ExtensionContext) {
           }
         );
 
-        // 直接打开译文文档，省去"打开原文再点翻译"两步
-        const doc = await vscode.workspace.openTextDocument({
-          content: result.translated.text,
-          language: 'markdown'
-        });
-        await vscode.window.showTextDocument(doc, { preview: false });
+        // 以渲染后的网页展示译文，阅读体验接近原文页面
+        const panel = vscode.window.createWebviewPanel(
+          'lens.releaseNotesTranslated',
+          'VS Code ' + result.notes.version + ' 发布说明（中文）',
+          vscode.ViewColumn.Active,
+          { enableScripts: false, retainContextWhenHidden: true }
+        );
+        panel.webview.html = renderMarkdownPage(
+          result.translated.text,
+          'VS Code ' + result.notes.version + ' 发布说明'
+        );
 
         const engineName = result.translated.engine === 'google' ? 'Google' : 'Bing';
         vscode.window.showInformationMessage(
-          'Lens: VS Code ' + result.notes.version + ' 发布说明已翻译（' + engineName + '）'
+          'Lens: VS Code ' + result.notes.version + ' 发布说明已翻译（' + engineName + '），可右键查看 Markdown 源'
         );
       } catch (err: unknown) {
         vscode.window.showErrorMessage('Lens: ' + (err instanceof Error ? err.message : String(err)));
