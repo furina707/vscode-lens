@@ -107,20 +107,22 @@ function toBingLang(code: string): string {
  *  - URL
  */
 const PROTECT_PATTERNS: { name: string; re: RegExp }[] = [
+  // 顺序很重要：先保护「更大的结构」，再保护其中更小的元素。
+  // 否则小元素先被占位符替换，大结构的正则就匹配不到了。
   // YAML frontmatter：文档元数据（版本号、日期等）翻译后会失效，整体保留
   { name: 'frontmatter', re: /^---\n[\s\S]*?\n---\n/ },
   { name: 'fence', re: /```[\s\S]*?```/g },
+  // HTML 块注释：发布说明里的 %IF % 条件标记必须原样保留，否则渲染会坏掉
+  { name: 'htmlComment', re: /<!--[\s\S]*?-->/g },
+  // Markdown 图片整体保留（alt 与地址都不翻译，alt 已由渲染器处理）
+  { name: 'mdImage', re: /!\[[^\]]*\]\([^)]*\)/g },
   { name: 'inlineCode', re: /`[^`\n]+`/g },
+  { name: 'htmlTag', re: /<\/?[a-zA-Z][^>]*>/g },
   // 产品名与技术术语：直译会变成「Visual Studio 代码」，保留原文更专业
   { name: 'productName', re: /Visual Studio Code|Visual Studio|VS Code|GitHub|JavaScript|TypeScript|Node\.js/g },
   // 行首 Markdown 标记（# 标题 / > 引用 / - * + 列表）：
   // 翻译引擎会把 # 转成全角 ＃，导致标题失效，必须原样保护
   { name: 'mdLinePrefix', re: /^(?:#{1,6}|>|[-*+])(?= )/gm },
-  // HTML 块注释：发布说明里的 %IF % 条件标记必须原样保留，否则渲染会坏掉
-  { name: 'htmlComment', re: /<!--[\s\S]*?-->/g },
-  { name: 'htmlTag', re: /<\/?[a-zA-Z][^>]*>/g },
-  // Markdown 图片整体保留（alt 与地址都不翻译）
-  { name: 'mdImage', re: /!\[[^\]]*\]\([^)]*\)/g },
   // Markdown 链接只保留「地址」部分，方括号内的显示文字仍需翻译
   { name: 'mdLinkTarget', re: /\]\([^)]*\)/g },
   { name: 'template', re: /\$\{[^}]*\}|\{\{[^}]*\}\}/g },

@@ -38,7 +38,7 @@ console.log('=== 列表 ===');
 console.log('');
 console.log('=== 行内元素 ===');
 check('链接', renderMarkdown('[text](https://a.com)').includes('<a href="https://a.com"'));
-check('图片', renderMarkdown('![alt](a.png)').includes('<img src="a.png"'));
+check('图片渲染', /<img src="[^"]*a\.png" alt="alt"/.test(renderMarkdown('![alt](a.png)')));
 check('粗体', renderMarkdown('**bold**').includes('<strong>bold</strong>'));
 check('行内代码', renderMarkdown('`code`').includes('<code>code</code>'));
 
@@ -66,6 +66,17 @@ console.log('=== 发布说明特有语法 ===');
 
 console.log('');
 console.log('=== 完整页面 ===');
+
+console.log('');
+console.log('=== 图片路径解析 ===');
+{
+  const rel = renderMarkdown('![shot](images/1_149/a.webp)');
+  check('相对路径转为绝对', rel.includes('https://code.visualstudio.com/assets/updates/1_149/a.webp'),
+    (rel.match(/src="([^"]+)"/) || [])[1]);
+  check('去掉 images/ 前缀', !rel.includes('/updates/images/'));
+  const abs = renderMarkdown('![shot](https://example.com/a.png)');
+  check('绝对路径原样保留', abs.includes('src="https://example.com/a.png"'));
+}
 {
   const page = renderMarkdownPage('# Hi', 'Title');
   check('HTML 文档结构', page.startsWith('<!DOCTYPE html>'));

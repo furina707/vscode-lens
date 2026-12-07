@@ -25,8 +25,17 @@ function renderInline(text: string): string {
   });
 
   // 图片 ![alt](src)
-  out = out.replace(/!\[([^\]]*)\]\(([^)\s]+)\)/g,
-    '<img src="$2" alt="$1" loading="lazy">');
+  out = out.replace(/!\[([^\]]*)\]\(([^)\s]+)\)/g, (_m, alt: string, src: string) => {
+    // 发布说明里的图片是相对路径（images/1_149/xxx.webp），
+    // 转成官方站点绝对地址才能正常加载
+    // 原文是 images/1_149/x.webp，官方站点的实际路径是 updates/1_149/x.webp
+    //（assets/updates/images/... 会 404，必须去掉 images/ 前缀）
+    const resolved = /^https?:\/\//i.test(src)
+      ? src
+      : 'https://code.visualstudio.com/assets/updates/' +
+        src.replace(/^\/+/, '').replace(/^images\//, '');
+    return '<img src="' + resolved + '" alt="' + alt + '" loading="lazy">';
+  });
 
   // 链接 [text](url)
   out = out.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g,
