@@ -5,6 +5,7 @@ import { LnkEditorProvider } from './lnkEditorProvider';
 import { parseAppImageBuffer } from './appImageParser';
 import { AppImageEditorProvider } from './appImageEditorProvider';
 import { PdfEditorProvider } from './pdfEditorProvider';
+import { fetchReleaseNotes } from './releaseNotes';
 import {
   translateText,
   normalizeLanguage,
@@ -295,6 +296,54 @@ export function activate(context: vscode.ExtensionContext) {
 
   context.subscriptions.push(translateCmd, restoreCmd, setLanguageCmd);
 
+  // ------------------------------------------------------------------
+  // 7. 翻译 VS Code 发布说明
+  //    内置发布说明是 Webview，无法直接注入；这里改为拉取其 Markdown 源，
+  //    在普通编辑器中打开，之后即可用 lens.translate 翻译。
+  // ------------------------------------------------------------------
+
+  /** 拉取 VS Code 发布说明并以 Markdown 打开，可直接翻译 */
+  const releaseNotesCmd = vscode.commands.registerCommand('lens.openReleaseNotes', async (versionArg?: string) => {
+    // 优先使用传入版本；否则用当前 VS Code 版本，再不行询问用户
+    let version = versionArg || vscode.version;
+    if (!version) {
+      const input = await vscode.window.showInputBox({
+        title: 'Lens: 翻译 VS Code 发布说明',
+        prompt: '输入要查看的版本号，例如 1.149 或 1.150.0',
+        value: '1.149'
+      });
+      if (!input) { return; }
+      version = input;
+    }
+
+    try {
+      const notes = await vscode.window.withProgress(
+        { location: vscode.ProgressLocation.Notification, title: 'Lens: 正在获取 VS Code ' + version + ' 发布说明…' },
+        async () => fetchReleaseNotes(version)
+      );
+
+      // 用 untitled 文档承载，避免污染用户磁盘；翻译与还原照常工作
+      const doc = await vscode.workspace.openTextDocument({
+        content: notes.markdown,
+        language: 'markdown'
+      });
+      await vscode.window.showTextDocument(doc, { preview: false });
+
+      const pick = await vscode.window.showInformationMessage(
+        'Lens: 已打开 VS Code ' + notes.version + ' 发布说明，是否立即翻译？',
+        '翻译为中文', '稍后'
+      );
+      if (pick === '翻译为中文') {
+        await vscode.commands.executeCommand('lens.translate');
+      }
+    } catch (err: unknown) {
+      vscode.window.showErrorMessage('Lens: ' + (err instanceof Error ? err.message : String(err)));
+    }
+  });
+
+  context.subscriptions.push(releaseNotesCmd);
+
+
   // 状态栏按钮：有译文快照时显示「还原原文」，否则显示「翻译」
   const statusBarItem = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 100);
   statusBarItem.command = 'lens.translate';
@@ -304,7 +353,12 @@ export function activate(context: vscode.ExtensionContext) {
 
   function updateTranslationStatusBar() {
     const editor = vscode.window.activeTextEditor;
-    if (!editor || editor.document.uri.scheme !== 'file') { statusBarItem.hide(); return; }
+    if (!editor) { statusBarItem.hide(); return; }
+    // 允许 file（普通文件）与 untitled（发布说明等内存文档）；
+    // 其余方案（如只读输出面板）不提供翻译入口
+    const scheme = editor.document.uri.scheme;
+    if (scheme !== 'file' && scheme !== 'untitled') { statusBarItem.hide(); return; }
+    if (editor.document.isClosed) { statusBarItem.hide(); return; }
     const isTranslated = translatedEditors.has(editor.document.uri.toString());
     statusBarItem.command = isTranslated ? 'lens.restoreTranslation' : 'lens.translate';
     statusBarItem.text = isTranslated ? '$(undo) 还原原文' : '$(globe) 翻译';

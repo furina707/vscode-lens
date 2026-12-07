@@ -100,7 +100,16 @@ function toBingLang(code: string): string {
 const PROTECT_PATTERNS: { name: string; re: RegExp }[] = [
   { name: 'fence', re: /```[\s\S]*?```/g },
   { name: 'inlineCode', re: /`[^`\n]+`/g },
+  // 行首 Markdown 标记（# 标题 / > 引用 / - * + 列表）：
+  // 翻译引擎会把 # 转成全角 ＃，导致标题失效，必须原样保护
+  { name: 'mdLinePrefix', re: /^(?:#{1,6}|>|[-*+])(?= )/gm },
+  // HTML 块注释：发布说明里的 %IF % 条件标记必须原样保留，否则渲染会坏掉
+  { name: 'htmlComment', re: /<!--[\s\S]*?-->/g },
   { name: 'htmlTag', re: /<\/?[a-zA-Z][^>]*>/g },
+  // Markdown 图片整体保留（alt 与地址都不翻译）
+  { name: 'mdImage', re: /!\[[^\]]*\]\([^)]*\)/g },
+  // Markdown 链接只保留「地址」部分，方括号内的显示文字仍需翻译
+  { name: 'mdLinkTarget', re: /\]\([^)]*\)/g },
   { name: 'template', re: /\$\{[^}]*\}|\{\{[^}]*\}\}/g },
   { name: 'printf', re: /%[sdfx@]/g },
   { name: 'url', re: /https?:\/\/[^\s<>"')\]]+/g }

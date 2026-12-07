@@ -1,0 +1,99 @@
+/**
+ * VS Code 发布说明（Release Notes）获取。
+ *
+ * VS Code 内置的发布说明是一个 Webview，扩展无法注入内容；
+ * 但其 Markdown 源文件公开在 microsoft/vscode-docs 仓库，
+ * 因此这里按版本号直接拉取对应的 release-notes 文档，
+ * 交给普通文本编辑器打开后即可使用 Lens 的翻译能力。
+ */
+
+import * as https from 'https';
+
+const USER_AGENT = 'vscode-lens/1.2.6';
+const RAW_BASE = 'https://raw.githubusercontent.com/microsoft/vscode-docs/main/release-notes';
+
+export interface ReleaseNotes {
+  /** 规范化版本号，如 1.149 */
+  version: string;
+  /** Markdown 正文 */
+  markdown: string;
+  /** 来源地址 */
+  sourceUrl: string;
+}
+
+/** 把 1.149.0 / v1.149 统一成 1_149（文件名格式） */
+export function toFileVersion(version: string): string {
+  const trimmed = version.trim().replace(/^v/i, '');
+  const parts = trimmed.split('.');
+  if (parts.length < 2) { return ''; }
+  return parts[0] + '_' + parts[1];
+}
+
+function fetchText(url: string, timeoutMs = 20000): Promise<{ status: number; body: string }> {
+  return new Promise((resolve, reject) => {
+    const req = https.get(url, { headers: { 'User-Agent': USER_AGENT, 'Accept': 'text/plain,*/*' } }, (res) => {
+      let data = '';
+      res.setEncoding('utf8');
+      res.on('data', (chunk: string) => { data += chunk; });
+      res.on('end', () => resolve({ status: res.statusCode || 0, body: data }));
+    });
+    req.on('error', reject);
+    req.setTimeout(timeoutMs, () => req.destroy(new Error('请求超时')));
+  });
+}
+
+/**
+ * 构造回退候选版本：从给定版本开始依次向前找。
+ * 不使用 GitHub API——它未认证时每小时仅 60 次，很容易被限流；
+ * 直接按版本号递减探测 raw 文件更稳定。
+ */
+function fallbackCandidates(major: number, minor: number, depth = 24): string[] {
+  const out: string[] = [];
+  let m = minor;
+  let maj = major;
+  for (let i = 0; i < depth && m >= 0; i++) {
+    out.push(maj + '_' + m);
+    m--;
+    // 版本号跨大版本时保守处理：只向前回溯同一大版本
+    if (m < 0) { break; }
+  }
+  return out;
+}
+
+/**
+ * 按版本号获取发布说明。
+ * 找不到精确版本时，回退到仓库中最新的可用版本。
+ */
+export async function fetchReleaseNotes(version: string): Promise<ReleaseNotes> {
+  const fileVersion = toFileVersion(version);
+  if (!fileVersion) {
+    throw new Error('无法解析 VS Code 版本号: ' + version);
+  }
+
+  const tryFetch = async (fv: string): Promise<ReleaseNotes | null> => {
+    const url = RAW_BASE + '/v' + fv + '.md';
+    const res = await fetchText(url);
+    if (res.status !== 200 || !res.body.trim()) { return null; }
+    return { version: fv.replace('_', '.'), markdown: res.body, sourceUrl: url };
+  };
+
+  /** 内容过少通常意味着该期仍是草稿（只有标题和占位符），回退时跳过 */
+  const MIN_DRAFT_BYTES = 8000;
+
+  const exact = await tryFetch(fileVersion);
+  if (exact) { return exact; }
+
+  // 精确版本不存在（预览版、尚未发布或版本号写错）：按版本号递减探测最近的可用一期
+  const [majorStr, minorStr] = fileVersion.split('_');
+  const candidates = fallbackCandidates(Number(majorStr), Number(minorStr));
+  for (const candidate of candidates) {
+    if (candidate === fileVersion) { continue; }
+    const notes = await tryFetch(candidate);
+    if (notes && notes.markdown.length >= MIN_DRAFT_BYTES) {
+      notes.version += ' (回退：' + fileVersion.replace('_', '.') + ' 暂无发布说明)';
+      return notes;
+    }
+  }
+
+  throw new Error('无法获取 VS Code ' + fileVersion.replace('_', '.') + ' 的发布说明，请检查网络连接');
+}

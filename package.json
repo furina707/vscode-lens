@@ -2,7 +2,7 @@
   "name": "vscode-lens",
   "displayName": "Lens - Universal File Inspector",
   "description": "Universal file inspector, editor, viewer and translator for VS Code with zero native dependencies.",
-  "version": "1.2.5",
+  "version": "1.2.6",
   "publisher": "furina707",
   "license": "MIT",
   "repository": {
@@ -43,6 +43,11 @@
       {
         "command": "lens.setTranslationLanguage",
         "title": "Set Default Translation Language",
+        "category": "Lens Translator"
+      },
+      {
+        "command": "lens.openReleaseNotes",
+        "title": "Open VS Code Release Notes (translatable)",
         "category": "Lens Translator"
       }
     ],
@@ -98,6 +103,15 @@
         {
           "command": "lens.translate",
           "group": "navigation@10"
+        },
+        {
+          "command": "lens.openReleaseNotes",
+          "group": "navigation@11"
+        }
+      ],
+      "commandPalette": [
+        {
+          "command": "lens.openReleaseNotes"
         }
       ]
     },
@@ -157,7 +171,7 @@
     "publish:major": "vsce publish major --allow-missing-repository",
     "test": "node scripts/unit-test.js && node scripts/snapshot-test.js",
     "test:translate": "node scripts/smoke-test.js",
-    "test:network": "node scripts/smoke-test.js && node scripts/protect-test.js && node scripts/lines-test.js",
+    "test:network": "node scripts/smoke-test.js && node scripts/protect-test.js && node scripts/lines-test.js && node scripts/release-notes-test.js",
     "test:all": "npm test && npm run test:network"
   },
   "devDependencies": {
