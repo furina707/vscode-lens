@@ -58,6 +58,13 @@ VS Code 内置的"发行说明"是 Webview，扩展无法直接注入翻译；Le
 
 点击后 Lens 会自动完成：识别当前 VS Code 版本 → 拉取对应 Markdown → 翻译 → **以渲染后的网页面板打开译文**，阅读体验与原发布说明页面一致。
 
+首次打开需要抓取并翻译（约 4~5 秒），译文会缓存在扩展的 globalStorage 中；**之后再次打开同一版本为秒开**，与 VS Code 内置发布说明体验一致。
+
+```
+命令面板 → Lens Translator: Refresh Release Notes (ignore cache)   # 强制重新翻译
+命令面板 → Lens Translator: Clear Release Notes Cache             # 清空缓存
+```
+
 ---
 
 ## 🧪 开发与测试

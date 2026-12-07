@@ -7,6 +7,7 @@ import { AppImageEditorProvider } from './appImageEditorProvider';
 import { PdfEditorProvider } from './pdfEditorProvider';
 import { fetchReleaseNotes } from './releaseNotes';
 import { renderMarkdownPage } from './markdownRenderer';
+import { ReleaseNotesCache } from './releaseNotesCache';
 import {
   translateText,
   normalizeLanguage,
@@ -303,6 +304,9 @@ export function activate(context: vscode.ExtensionContext) {
   //    在普通编辑器中打开，之后即可用 lens.translate 翻译。
   // ------------------------------------------------------------------
 
+  /** 发布说明译文缓存（存放在扩展的 globalStorage 目录） */
+  const releaseNotesCache = new ReleaseNotesCache(context.globalStorageUri.fsPath);
+
   /**
    * 获取 VS Code 发布说明并翻译，直接在编辑器中打开译文。
    * 版本号解析顺序：显式传入 > 当前 VS Code 版本 > 询问用户。
@@ -322,52 +326,94 @@ export function activate(context: vscode.ExtensionContext) {
         version = input;
       }
 
-      try {
-        const result = await vscode.window.withProgress(
-          {
-            location: vscode.ProgressLocation.Notification,
-            title: 'Lens: 正在获取并翻译 VS Code ' + version + ' 发布说明…',
-            cancellable: false
-          },
-          async (progress) => {
-            progress.report({ message: '获取 Markdown 原文' });
-            const notes = await fetchReleaseNotes(version);
+      const config = getTranslationConfig();
+      const targetLang = inferTargetLanguage();
 
-            progress.report({ message: '翻译中（原文 ' + Math.round(notes.markdown.length / 1024) + ' KB）' });
-            const config = getTranslationConfig();
-            const target = inferTargetLanguage();
-            const translated = await translateText(notes.markdown, {
-              from: config.source,
-              to: target,
-              engine: config.engine
-            });
-            return { notes, translated };
-          }
-        );
+      try {
+        // 先查缓存：命中时无需任何网络请求，打开即为秒开
+        const cached = releaseNotesCache.get(version, targetLang);
+        let markdown: string;
+        let displayVersion: string;
+        let engineName: string;
+
+        if (cached) {
+          markdown = cached.markdown;
+          displayVersion = cached.version;
+          engineName = cached.engine;
+        } else {
+          const fetched = await vscode.window.withProgress(
+            {
+              location: vscode.ProgressLocation.Notification,
+              title: 'Lens: 正在获取并翻译 VS Code ' + version + ' 发布说明…',
+              cancellable: false
+            },
+            async (progress) => {
+              progress.report({ message: '获取 Markdown 原文' });
+              const notes = await fetchReleaseNotes(version);
+
+              progress.report({ message: '翻译中（原文 ' + Math.round(notes.markdown.length / 1024) + ' KB）' });
+              const translated = await translateText(notes.markdown, {
+                from: config.source,
+                to: targetLang,
+                engine: config.engine
+              });
+              return { notes, translated };
+            }
+          );
+
+          markdown = fetched.translated.text;
+          displayVersion = fetched.notes.version;
+          engineName = fetched.translated.engine;
+
+          // 写缓存，下次打开秒开
+          releaseNotesCache.set({
+            version,
+            targetLanguage: targetLang,
+            markdown,
+            engine: engineName,
+            cachedAt: Date.now()
+          });
+        }
 
         // 以渲染后的网页展示译文，阅读体验接近原文页面
         const panel = vscode.window.createWebviewPanel(
           'lens.releaseNotesTranslated',
-          'VS Code ' + result.notes.version + ' 发布说明（中文）',
+          'VS Code ' + displayVersion + ' 发布说明（' + (cached ? '缓存' : '中文') + '）',
           vscode.ViewColumn.Active,
           { enableScripts: false, retainContextWhenHidden: true }
         );
         panel.webview.html = renderMarkdownPage(
-          result.translated.text,
-          'VS Code ' + result.notes.version + ' 发布说明'
+          markdown,
+          'VS Code ' + displayVersion + ' 发布说明'
         );
 
-        const engineName = result.translated.engine === 'google' ? 'Google' : 'Bing';
-        vscode.window.showInformationMessage(
-          'Lens: VS Code ' + result.notes.version + ' 发布说明已翻译（' + engineName + '），可右键查看 Markdown 源'
-        );
+        if (!cached) {
+          const engine = engineName === 'google' ? 'Google' : 'Bing';
+          vscode.window.showInformationMessage(
+            'Lens: VS Code ' + displayVersion + ' 发布说明已翻译（' + engine + '），已缓存，下次秒开'
+          );
+        }
       } catch (err: unknown) {
         vscode.window.showErrorMessage('Lens: ' + (err instanceof Error ? err.message : String(err)));
       }
     }
   );
 
-  context.subscriptions.push(releaseNotesCmd);
+  /** 清除发布说明译文缓存 */
+  const clearCacheCmd = vscode.commands.registerCommand('lens.clearReleaseNotesCache', async () => {
+    const n = releaseNotesCache.clear();
+    vscode.window.showInformationMessage(
+      n > 0 ? 'Lens: 已清除 ' + n + ' 份发布说明缓存' : 'Lens: 缓存已是空的'
+    );
+  });
+
+  /** 强制重新抓取并翻译（忽略缓存） */
+  const refreshCmd = vscode.commands.registerCommand('lens.refreshReleaseNotes', async () => {
+    releaseNotesCache.clear();
+    await vscode.commands.executeCommand('lens.openReleaseNotes');
+  });
+
+  context.subscriptions.push(releaseNotesCmd, clearCacheCmd, refreshCmd);
 
 
   // 状态栏按钮：有译文快照时显示「还原原文」，否则显示「翻译」
