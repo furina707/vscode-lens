@@ -457,6 +457,9 @@ async function getBingAuth(timeoutMs: number): Promise<{ key: string; token: str
   return bingAuthCache;
 }
 
+/** Bing 网页翻译的并发请求数。共用一份会话凭据，过高易触发反滥用限制 */
+const BING_CONCURRENCY = 3;
+
 /** Bing 网页翻译免费接口（无 API Key，走 translator 页面同款 ttranslatev3） */
 async function bingTranslate(text: string, options: TranslateOptions): Promise<{ text: string; detectedSource?: string }> {
   const { key, token, ig, cookie } = await getBingAuth(options.timeoutMs || DEFAULT_TIMEOUT);
@@ -464,50 +467,65 @@ async function bingTranslate(text: string, options: TranslateOptions): Promise<{
   const to = toBingLang(normalizeLanguage(options.to));
 
   const chunks = chunkText(text, MAX_CHUNK_CHARS);
-  let translated = '';
+  const results: string[] = new Array(chunks.length);
   let detectedSource: string | undefined;
-  for (const chunk of chunks) {
-    const form = new URLSearchParams({
-      fromLang: from === 'auto' ? 'en' : from,
-      to,
-      text: chunk,
-      token,
-      key
-    }).toString();
+  let cursor = 0;
 
-    const endpoint = ig
-      ? `https://cn.bing.com/ttranslatev3?isVertical=1&IG=${encodeURIComponent(ig)}&IID=translator.5028.1`
-      : 'https://cn.bing.com/ttranslatev3?isVertical=1';
-    const headers: Record<string, string> = {
-      'Content-Type': 'application/x-www-form-urlencoded',
-      'Referer': 'https://cn.bing.com/translator',
-      'Origin': 'https://cn.bing.com',
-      'Accept': 'application/json'
-    };
-    if (cookie) { headers['Cookie'] = cookie; }
-    const res = await request(endpoint, 'POST', headers, form, options.timeoutMs);
-    if (res.status !== 200) {
-      // 凭据可能已失效，清除缓存以便下次重新抓取
-      bingAuthCache = undefined;
-      throw new Error(`Bing 翻译请求失败 (HTTP ${res.status})`);
+  const worker = async (): Promise<void> => {
+    while (cursor < chunks.length) {
+      const index = cursor++;
+      const chunk = chunks[index];
+      const form = new URLSearchParams({
+        fromLang: from === 'auto' ? 'en' : from,
+        to,
+        text: chunk,
+        token,
+        key
+      }).toString();
+
+      const endpoint = ig
+        ? `https://cn.bing.com/ttranslatev3?isVertical=1&IG=${encodeURIComponent(ig)}&IID=translator.5028.1`
+        : 'https://cn.bing.com/ttranslatev3?isVertical=1';
+      const headers: Record<string, string> = {
+        'Content-Type': 'application/x-www-form-urlencoded',
+        'Referer': 'https://cn.bing.com/translator',
+        'Origin': 'https://cn.bing.com',
+        'Accept': 'application/json'
+      };
+      if (cookie) { headers['Cookie'] = cookie; }
+      const res = await request(endpoint, 'POST', headers, form, options.timeoutMs);
+      if (res.status !== 200) {
+        // 凭据可能已失效，清除缓存以便下次重新抓取
+        bingAuthCache = undefined;
+        throw new Error(`Bing 翻译请求失败 (HTTP ${res.status})`);
+      }
+      let parsed: TranslationItem[];
+      try {
+        parsed = JSON.parse(res.body) as TranslationItem[];
+      } catch {
+        throw new Error('Bing 翻译返回了无法解析的响应');
+      }
+      if (!Array.isArray(parsed) || !parsed[0]?.translations?.[0]?.text) {
+        // 有时返回 {"statusCode":205} 表示需要刷新凭据重试
+        bingAuthCache = undefined;
+        throw new Error('Bing 翻译响应格式异常');
+      }
+      // 按原分块顺序落位，保证拼接结果与串行版本一致
+      results[index] = parsed[0].translations[0].text;
+      if (parsed[0].detectedLanguage?.language) {
+        detectedSource = parsed[0].detectedLanguage.language;
+      }
     }
-    let parsed: TranslationItem[];
-    try {
-      parsed = JSON.parse(res.body) as TranslationItem[];
-    } catch {
-      throw new Error('Bing 翻译返回了无法解析的响应');
-    }
-    if (!Array.isArray(parsed) || !parsed[0]?.translations?.[0]?.text) {
-      // 有时返回 {"statusCode":205} 表示需要刷新凭据重试
-      bingAuthCache = undefined;
-      throw new Error('Bing 翻译响应格式异常');
-    }
-    translated += parsed[0].translations[0].text;
-    if (parsed[0].detectedLanguage?.language) {
-      detectedSource = parsed[0].detectedLanguage.language;
-    }
-  }
-  return { text: translated, detectedSource };
+  };
+
+  // allSettled：一块失败时不让其他在途请求变成未处理的 Promise rejection
+  const settled = await Promise.allSettled(
+    Array.from({ length: Math.min(BING_CONCURRENCY, chunks.length) }, () => worker())
+  );
+  const failed = settled.find(s => s.status === 'rejected');
+  if (failed && failed.status === 'rejected') { throw failed.reason; }
+
+  return { text: results.join(''), detectedSource };
 }
 
 /**

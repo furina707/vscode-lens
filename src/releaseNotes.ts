@@ -50,7 +50,7 @@ function fetchText(url: string, timeoutMs = 20000): Promise<{ status: number; bo
 function fallbackCandidates(major: number, minor: number, depth = 24): string[] {
   const out: string[] = [];
   let m = minor;
-  let maj = major;
+  const maj = major;
   for (let i = 0; i < depth && m >= 0; i++) {
     out.push(maj + '_' + m);
     m--;
@@ -60,9 +60,12 @@ function fallbackCandidates(major: number, minor: number, depth = 24): string[] 
   return out;
 }
 
+/** 回退探测的并发数。过高会给官方站点带来瞬时压力，4 足以覆盖绝大多数场景 */
+const FALLBACK_CONCURRENCY = 4;
+
 /**
  * 按版本号获取发布说明。
- * 找不到精确版本时，回退到仓库中最新的可用版本。
+ * 找不到精确版本时，并发回退到仓库中最新的可用版本。
  */
 export async function fetchReleaseNotes(version: string): Promise<ReleaseNotes> {
   const fileVersion = toFileVersion(version);
@@ -88,12 +91,24 @@ export async function fetchReleaseNotes(version: string): Promise<ReleaseNotes> 
   const exact = await tryFetch(fileVersion);
   if (exact) { return exact; }
 
-  // 精确版本不存在（预览版、尚未发布或版本号写错）：按版本号递减探测最近的可用一期
+  // 精确版本不存在（预览版、尚未发布或版本号写错）：并发探测最近的可用一期
   const [majorStr, minorStr] = fileVersion.split('_');
-  const candidates = fallbackCandidates(Number(majorStr), Number(minorStr));
-  for (const candidate of candidates) {
-    if (candidate === fileVersion) { continue; }
-    const notes = await tryFetch(candidate);
+  const candidates = fallbackCandidates(Number(majorStr), Number(minorStr))
+    .filter(c => c !== fileVersion);
+  const found: (ReleaseNotes | null)[] = new Array(candidates.length);
+  let cursor = 0;
+  const worker = async (): Promise<void> => {
+    while (cursor < candidates.length) {
+      const index = cursor++;
+      found[index] = await tryFetch(candidates[index]);
+    }
+  };
+  await Promise.all(
+    Array.from({ length: Math.min(FALLBACK_CONCURRENCY, candidates.length) }, () => worker())
+  );
+
+  // 候选按版本号降序排列：取第一个内容完整的一期，行为与串行回退一致
+  for (const notes of found) {
     if (notes && notes.markdown.length >= MIN_DRAFT_BYTES) {
       notes.version += ' (回退：' + fileVersion.replace('_', '.') + ' 暂无发布说明)';
       return notes;

@@ -203,7 +203,7 @@
     "publish:patch": "vsce publish patch --allow-missing-repository",
     "publish:minor": "vsce publish minor --allow-missing-repository",
     "publish:major": "vsce publish major --allow-missing-repository",
-    "test": "node scripts/unit-test.js && node scripts/snapshot-test.js && node scripts/render-test.js && node scripts/cache-test.js",
+    "test": "node scripts/unit-test.js && node scripts/snapshot-test.js && node scripts/render-test.js && node scripts/cache-test.js && node scripts/stream-test.js",
     "test:translate": "node scripts/smoke-test.js",
     "test:network": "node scripts/smoke-test.js && node scripts/protect-test.js && node scripts/lines-test.js && node scripts/release-notes-test.js",
     "test:all": "npm test && npm run test:network"

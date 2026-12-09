@@ -10,7 +10,7 @@ import { AppImageEditorProvider } from './appImageEditorProvider';
 import { PdfEditorProvider } from './pdfEditorProvider';
 import { fetchReleaseNotes } from './releaseNotes';
 import { renderMarkdownPage, renderStreamingPage, renderBlocksWithIds, renderBlockHtml } from './markdownRenderer';
-import { splitIntoBlocks, isTranslatableBlock } from './streamBlocks';
+import { splitIntoBlocks, isTranslatableBlock, packBlocksForTranslation, unpackBatchTranslation } from './streamBlocks';
 import { ReleaseNotesCache } from './releaseNotesCache';
 import { findModelDir, translateLocally } from './localTranslator';
 import {
@@ -438,47 +438,62 @@ export function activate(context: vscode.ExtensionContext) {
         renderBlocksWithIds(blocks.map((b: { source: string }) => b.source))
       );
 
-      // 3) 后台逐块翻译，边翻译边推送
+      // 3) 后台批量翻译：把小块合并成接近接口上限的大块，请求数从「块数」降到「批数」
       void (async () => {
         const translated = new Array<string>(blocks.length);
+        const translate = (text: string) => translateText(text, {
+          from: config.source,
+          to: targetLang,
+          engine: config.engine === 'local' ? 'auto' : config.engine
+        });
+
+        // 不可翻译的块首屏已是原文，直接计入进度
         let doneCount = 0;
+        for (const block of blocks) {
+          if (!isTranslatableBlock(block.source)) {
+            translated[block.index] = block.source;
+            doneCount++;
+          }
+        }
+        const publishBlock = async (index: number) => {
+          await panel.webview.postMessage({
+            type: 'updateBlock', index, html: renderBlockHtml(translated[index])
+          });
+          await panel.webview.postMessage({
+            type: 'done', text: '正在翻译 ' + (++doneCount) + '/' + blocks.length
+          });
+        };
+
+        const batches = packBlocksForTranslation(blocks);
         let cursor = 0;
         const concurrency = 3;
 
         const worker = async (): Promise<void> => {
-          while (cursor < blocks.length) {
-            const index = cursor++;
-            const block = blocks[index];
-            if (!isTranslatableBlock(block.source)) {
-              translated[index] = block.source;
-              continue;
-            }
+          while (cursor < batches.length) {
+            const batch = batches[cursor++];
+            let parts: string[] = [];
             try {
-              const res = await translateText(block.source, {
-                from: config.source,
-                to: targetLang,
-                engine: config.engine === 'local' ? 'auto' : config.engine
-              });
-              translated[index] = res.text;
-              await panel.webview.postMessage({
-                type: 'updateBlock',
-                index: block.index,
-                html: renderBlockHtml(res.text)
-              });
+              parts = unpackBatchTranslation((await translate(batch.combined)).text, batch.indices.length);
             } catch {
-              // 单块失败时保留原文，不中断整体流程
-              translated[index] = block.source;
+              // 整批失败时逐块兜底，避免一批连坐导致大片原文
             }
-            doneCount++;
-            await panel.webview.postMessage({
-              type: 'done',
-              text: '正在翻译 ' + doneCount + '/' + blocks.length
-            });
+            if (parts.length !== batch.indices.length || parts.some(p => !p.trim())) {
+              for (const index of batch.indices) {
+                try {
+                  translated[index] = (await translate(blocks[index].source)).text;
+                } catch {
+                  translated[index] = blocks[index].source;
+                }
+              }
+            } else {
+              batch.indices.forEach((index, i) => { translated[index] = parts[i]; });
+            }
+            for (const index of batch.indices) { await publishBlock(index); }
           }
         };
 
         await Promise.all(
-          Array.from({ length: Math.min(concurrency, blocks.length) }, () => worker())
+          Array.from({ length: Math.min(concurrency, batches.length) }, () => worker())
         );
 
         // 全部完成后写缓存，下次秒开

@@ -16,9 +16,10 @@ export interface LocalTranslateResult {
   engine: 'local';
 }
 
-interface PipelineFn {
-  (text: string, options?: { max_new_tokens?: number }): Promise<{ translation_text: string }[]>;
-}
+type PipelineFn = (
+  text: string | string[],
+  options?: { max_new_tokens?: number }
+) => Promise<{ translation_text: string }[]>;
 
 /** 缓存的 pipeline 实例，避免重复加载模型 */
 let pipelineCache: PipelineFn | undefined;
@@ -106,40 +107,84 @@ function postProcess(text: string): string {
   return out.trim();
 }
 
+/** 一次送入模型的句子数。批量前向传播比逐句调用快得多，过大则 CPU 内存占用高 */
+const LOCAL_BATCH_SIZE = 8;
+
+export interface LocalSegmentTask {
+  lineIndex: number;
+  text: string;
+  maxTokens: number;
+}
+
+export interface LocalTranslationPlan {
+  lines: string[];
+  tasks: LocalSegmentTask[];
+  /** 每行对应的任务下标，-1 表示空片段（原文为空，不参与翻译） */
+  partIndices: number[][];
+}
+
 /**
- * 逐行翻译：模型对单句效果最好，长文本需要按行拆开。
+ * 规划本地翻译：保留行结构，空行/无字母行不参与翻译。
+ * 纯函数，便于离线测试批量拆分与重组的正确性。
+ */
+export function planLocalSegments(text: string): LocalTranslationPlan {
+  const lines = text.split('\n');
+  const tasks: LocalSegmentTask[] = [];
+  const partIndices: number[][] = [];
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (!line.trim() || !/[A-Za-z]/.test(line)) {
+      partIndices.push([]);
+      continue;
+    }
+    // 超长行先按句号切分，避免超出模型的最佳长度
+    const segments = line.length > 400
+      ? line.match(/[^.!?]+[.!?]+\s*/g) || [line]
+      : [line];
+    partIndices.push(segments.map(seg => {
+      if (!seg.trim()) { return -1; }
+      tasks.push({ lineIndex: i, text: seg, maxTokens: Math.min(256, seg.length * 3) });
+      return tasks.length - 1;
+    }));
+  }
+
+  return { lines, tasks, partIndices };
+}
+
+/** 把批量译文按规划重组回原来的行结构 */
+export function assembleLocalLines(plan: LocalTranslationPlan, results: string[]): string {
+  return plan.lines.map((line, i) => {
+    const indices = plan.partIndices[i];
+    if (!indices || indices.length === 0) { return line; }
+    return indices.map(idx => idx < 0 ? '' : (results[idx] ?? '')).join('');
+  }).join('\n');
+}
+
+/**
+ * 批量翻译：把各行片段攒成批次一次性送入模型。
+ * transformers.js 内部对 string[] 走真正的 batch 推理，
+ * 相比逐句调用显著减少 CPU 上重复的前向传播开销。
  */
 export async function translateLocally(
   modelRoot: string,
   text: string
 ): Promise<LocalTranslateResult> {
   const translator = await loadLocalPipeline(modelRoot);
+  const plan = planLocalSegments(text);
+  const results: string[] = new Array(plan.tasks.length);
 
-  const lines = text.split('\n');
-  const out: string[] = [];
-
-  for (const line of lines) {
-    // 空行与无字母的行原样保留（代码、符号等）
-    if (!line.trim() || !/[A-Za-z]/.test(line)) {
-      out.push(line);
-      continue;
-    }
-
-    // 超长行先按句号切分，避免超出模型的最佳长度
-    const segments = line.length > 400
-      ? line.match(/[^.!?]+[.!?]+\s*/g) || [line]
-      : [line];
-
-    const translated: string[] = [];
-    for (const seg of segments) {
-      if (!seg.trim()) { continue; }
-      const result = await translator(seg, { max_new_tokens: Math.min(256, seg.length * 3) });
-      translated.push(postProcess(result[0]?.translation_text || seg));
-    }
-    out.push(translated.join(''));
+  for (let start = 0; start < plan.tasks.length; start += LOCAL_BATCH_SIZE) {
+    const batch = plan.tasks.slice(start, start + LOCAL_BATCH_SIZE);
+    // 统一取批内最大生成长度；generate 遇到 EOS 会提前停止，不会浪费输出
+    const maxTokens = Math.max(...batch.map(task => task.maxTokens));
+    const outputs = await translator(batch.map(task => task.text), { max_new_tokens: maxTokens });
+    batch.forEach((task, i) => {
+      results[start + i] = postProcess(outputs[i]?.translation_text || task.text);
+    });
   }
 
-  return { text: out.join('\n'), engine: 'local' };
+  return { text: assembleLocalLines(plan, results), engine: 'local' };
 }
 
 /** 释放缓存的模型实例 */
